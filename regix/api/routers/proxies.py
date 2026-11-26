@@ -27,7 +27,7 @@ def api_proxy_test(req: ProxyTestReq):
     """并发测试代理连通性。复用真实注册流程的 create_http_session（含 socks5->socks5h
     标准化、trust_env=False），保证「测试正常」== 「跑号能用」。返回 ok / 延迟 / 出口 IP。
 
-    协议说明：不写协议的 `ip:port` 被 curl 按 HTTP 代理处理；SOCKS5 需显式写 socks5://。
+    proxykit 按 HTTP 解析 `host:port` 和 `host:port:user:pass`；SOCKS5 需显式写 socks5://。
     """
     import time as _t
     from concurrent.futures import ThreadPoolExecutor
@@ -231,5 +231,4 @@ def api_proxy_pool_reset(req: ProxyPoolResetReq):
     n = db.reset_proxy_counts(req.proxy)
     return {"ok": True, "reset": n, "items": db.list_proxies(),
             "stats": db.proxy_pool_stats()}
-
 

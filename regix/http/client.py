@@ -5,6 +5,8 @@ HTTP 客户端 - 使用 curl_cffi 实现 TLS 指纹模拟
 import logging
 from typing import Optional
 
+from proxykit import parse_proxy
+
 logger = logging.getLogger(__name__)
 
 # 尝试使用 curl_cffi（推荐，自带 TLS 指纹模拟）
@@ -133,21 +135,26 @@ def create_http_session(
     创建 HTTP 会话。优先使用 curl_cffi 模拟浏览器 TLS 指纹，
     不可用时降级到 requests。
     """
+    try:
+        config = parse_proxy(proxy)
+    except ValueError:
+        raise ValueError("无效的代理地址") from None
+    if config and (not config.host or config.scheme not in {
+        "http", "https", "socks4", "socks4a", "socks5", "socks5h",
+    }):
+        raise ValueError("无效的代理地址或协议")
+
+    normalized_proxy = config.url if config else ""
+    if config and config.scheme == "socks5":
+        # 保持 SOCKS 代理端 DNS 解析；数据库仍以用户原始输入为代理池键。
+        normalized_proxy = "socks5h://" + normalized_proxy.split("://", 1)[1]
+
     if _HAS_CFFI:
         session = CffiSession(impersonate=impersonate)
         # 使用显式配置，避免被系统 HTTP(S)_PROXY 隐式污染。
         session.trust_env = False
-        if proxy:
-            # curl_cffi 在 SOCKS 代理下建议使用 socks5h，让 DNS 走代理端解析。
-            # 这能减少本地 DNS/链路导致的 TLS 握手异常。
-            normalized_proxy = proxy
-            if proxy.startswith("socks5://"):
-                normalized_proxy = "socks5h://" + proxy[len("socks5://"):]
-                logger.info("代理协议已标准化: socks5:// -> socks5h://")
-            session.proxies = {"https": normalized_proxy, "http": normalized_proxy}
-        else:
-            # 显式设置空代理，覆盖系统环境变量 (trust_env=False 对 libcurl 不够)
-            session.proxies = {"https": "", "http": ""}
+        # 直连时也显式设置空代理（trust_env=False 对 libcurl 不够）。
+        session.proxies = {"https": normalized_proxy, "http": normalized_proxy}
         # 代理链路 5.4% 偶发 TLS 瞬断，原 session 重试实测 8/8 一次即恢复。
         # 包在这里才能同时覆盖 auth_flow 的 35 处调用和 sentinel（它直接拿 session 自己发请求）。
         return _TlsRetrySession(session)
@@ -163,7 +170,7 @@ def create_http_session(
         adapter = HTTPAdapter(max_retries=retry)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
-        if proxy:
-            session.proxies = {"https": proxy, "http": proxy}
+        if normalized_proxy:
+            session.proxies = {"https": normalized_proxy, "http": normalized_proxy}
         session.headers["User-Agent"] = user_agent or USER_AGENT
         return session
