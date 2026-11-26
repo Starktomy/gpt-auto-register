@@ -65,7 +65,14 @@ export const useRuntimeStore = defineStore('runtime', () => {
             lastRunResult.value = { email: d.email, error: d.message }
             addLog('错误: ' + d.message, 'err')
           } else if (d.kind === 'phase') {
-            addLog(`phase=${d.phase} email=${d.email}`, 'evt')
+            // 套餐查询现在在 done 之后跑（账号先可用，前端先拿结果），
+            // plan_checked 会晚于 done 到达 —— 这里把套餐结论直接打出来，
+            // 否则日志里只剩一行干巴巴的 phase 名。
+            if (d.phase === 'plan_checked') {
+              addLog(`[plan] ${d.email} → ${d.label || d.plan_label || '未知'}`, 'evt')
+            } else {
+              addLog(`phase=${d.phase} email=${d.email}`, 'evt')
+            }
           }
         } catch (_) {}
       },
@@ -85,6 +92,8 @@ export const useRuntimeStore = defineStore('runtime', () => {
   }
 
   // ─── 自动跑号全局 SSE（app 启动时连一次，自动重连） ───
+  let autoRetryDelay = 2000
+
   function connectAutoStream() {
     if (autoEs) { try { autoEs.close() } catch (_) {} }
     const es = createSSE('/api/auto/stream', {
@@ -115,11 +124,15 @@ export const useRuntimeStore = defineStore('runtime', () => {
         } catch (_) {}
       },
     }, () => {
-      // 断线自动重连
+      // 断线自动重连，指数退避封顶 30s：
+      // 后端没起来时固定 2s 重试会在日志里刷出每分钟 30 次的连接错误。
       try { es.close() } catch (_) {}
       autoEs = null
-      setTimeout(connectAutoStream, 2000)
+      setTimeout(connectAutoStream, autoRetryDelay)
+      autoRetryDelay = Math.min(30000, Math.round(autoRetryDelay * 1.5))
     })
+    // 连接建立（收到任意消息）即认为恢复，重置退避
+    es.onopen = () => { autoRetryDelay = 2000 }
     autoEs = es
   }
 
