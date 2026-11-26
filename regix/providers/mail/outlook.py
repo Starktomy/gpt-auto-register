@@ -511,8 +511,21 @@ def fetch_otp_via_imap(
             except Exception:
                 pass
         except FatalOutlookMailError:
+            # 这些是「重试也没用」的终态错误，直接上抛 —— 但 IMAP 连接必须先关：
+            # 泄漏的 socket 会一直挂到 GC，批量跑号时一天能攒出几百个。
+            if M:
+                try:
+                    M.logout()
+                except Exception:
+                    pass
             raise
         except _MailRaceStopped:
+            # 另一条通道赢了：停在下一个安全边界，同样先关连接再退出。
+            if M:
+                try:
+                    M.logout()
+                except Exception:
+                    pass
             raise
         except Exception as e:
             if _is_fatal_imap_error(e):

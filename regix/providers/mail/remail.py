@@ -311,14 +311,8 @@ class RemailMailProvider(MailProvider):
         self._service_token = token
         self._order_no = str(order.get("order_no") or "")
         self._seen_mail_ids = set()
-        # 这次尝试先记上：万一这单又失败了，attempt_count 涨上去，
-        # 超过上限就不再复用它（否则会死循环卡在一个坏邮箱上）。
-        try:
-            from regix.storage import facade as db
-            db.mark_remail_order_attempt(self._order_no, ok=True)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[remail] 记尝试次数失败（不影响复用）: {e}")
-
+        # claim_reusable_remail_order 已经原子地记了这次尝试（attempt_count+1），
+        # 这里不能再补一次 —— 否则复用一次烧两个名额，10 次上限实际只有 5 次。
         logger.info(
             f"[remail] ♻️ 复用已购长效邮箱 email={email} "
             f"order={self._order_no[:16] or '-'}（已付费，不重复下单）"
