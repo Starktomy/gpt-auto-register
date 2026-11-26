@@ -15,3 +15,12 @@ export const createPaymentLink = (payload) => http.post('/api/payment/link', pay
 // 耗时 30~90 秒，可能触发邮箱验证码和短信验证，所以单给一个长超时。
 export const preparePaymentToken = (payload) =>
   http.post('/api/payment/prepare', payload, { timeout: 300000 })
+
+// 卡直付：custom checkout + Stripe ConfirmationToken 全链路。
+// 卡数据只在内存走一遍，不落库；3DS 时返回 next_action_url 由持卡人完成。
+export const payWithCard = (payload) =>
+  http.post('/api/payment/card', payload, { timeout: 420000 })
+
+// 3DS 完成后回查 checkout 终态。
+export const getCardPayStatus = (payload) =>
+  http.post('/api/payment/card/status', payload, { timeout: 60000 })

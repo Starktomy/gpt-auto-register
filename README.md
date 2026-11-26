@@ -21,6 +21,14 @@
 
 ## 快速开始
 
+Regix 使用同级目录的 `mailkit` 和 `proxykit` 源码，不从 PyPI 安装同名包。
+请将 `mailkit`（0.2.1 起）和 `proxykit`（0.2.x）分别放在 Regix 的 `../mailkit`、`../proxykit`。
+Docker Compose 可用 `MAILKIT_SOURCE` / `PROXYKIT_SOURCE` 指定其他源码目录。
+
+Outlook 取件完全交给 `mailkit.wait_for_outlook_code()`：OAuth、Graph/IMAP 并行取件、邮件筛选和验证码提取都在库里。Regix 只管理邮箱池并传入筛选条件；Remail、CF 临时邮箱和 iCloud 中转仍走原有服务接口。
+`proxykit` 负责 HTTP 会话的代理地址解析，支持 `host:port`、`host:port:user:pass` 和完整代理 URL。
+已有的邮箱池和代理池数据无需迁移。
+
 ### Docker 运行（推荐）
 
 ```bash
@@ -51,10 +59,12 @@ docker compose up -d --build
 ```bash
 git clone https://github.com/Regert888/gpt-outlook-register.git
 cd gpt-auto-register
-uv sync
-regix-webui
+uv sync --locked
+uv run regix-webui
 # 浏览器自动打开 http://127.0.0.1:8765/
 ```
+
+不使用 uv 时，可在虚拟环境中运行 `python -m pip install ../mailkit ../proxykit .`。
 
 公网启动：
 
@@ -219,6 +229,43 @@ WebUI 里点「生成支付链接」失败时会直接给出「重登换 Codex t
 **优惠可以手输，也可以读账号**：弹窗里「优惠码」填自定义码（`promo_code`），
 「试用活动」填官方活动 id（`promo_campaign`）；点「读取账号」会用这个号
 `plus_check.plus_trial_campaign_id` 自动填上。
+
+## 卡直付
+
+「生成支付链接」弹窗切到**卡直付**模式，对选中账号直接走完整支付：
+custom `oaics_` checkout → Stripe ConfirmationToken → ChatGPT confirm →
+Stripe `payment_intents/confirm`。链路字段集来自 reverse-short-checkout
+（jinmo）2026-11-26 实网抓包，移植进 `regix/services/card_payment.py`。
+
+- **Team 1 席舞步**：先按 2 席建单（Team 最低 2 席）→ 轮询
+  `business_minimum_seats` → 命中 1 后 `checkout/update` 降回 1 席。
+  优惠码在 create 与 update 各带一次；试用活动 id 仅 create 生效。
+  Plus 无席位概念，直接建单。
+- **卡数据不落库**：只在内存里走一遍流程；日志与响应只出现 brand/last4 掩码。
+- **3DS 不绕过**：银行要求挑战时返回 `next_action_url`，持卡人在浏览器
+  完成后点「刷新状态」回查终态（`POST /api/payment/card/status`）。
+- **出口国家事前对齐（proxykit）**：OpenAI 校验 `billing_details.country`
+  必须等于请求出口 IP 的国家。自动匹配（默认开）时：账号注册代理先验活，
+  出口国家已匹配直接用（保持「注册与付款同一 IP」）；不符则让 proxykit
+  已配置的供应商（`~/.config/proxykit/config.json` 或
+  `PROXYKIT_<KEY>_TEMPLATE`）按目标国家生成 **sticky** 代理并逐条检测
+  （`check_proxy`：出口 IP + 国家 + 延迟），检测通过才进支付链。
+- **整条链同一出口 IP**：ChatGPT checkout、Sentinel、Stripe 腿、状态轮询
+  共用同一个 session（同一代理、同一连接池）；生成的代理开满 90 分钟
+  sticky 会话（SwiftProxy 家族上限，按各家 max_ttl 收敛），3DS 后的状态
+  回查也走**支付时登记的那条代理**（内存注册表，凭据不落库），支付全程
+  不换 IP。
+- **卡账单国家可自定**：Stripe 侧的卡账单地址 country 对应发卡行 AVS
+  校验，允许与支付区域不同（表单里可单独填）；留空才缺省跟随支付国家。
+  与出口 IP 强校验的是 checkout 的 `billing_details.country`，那部分由
+  上面的出口对齐保证。
+- Codex token 口径与生成支付链接完全一致，缺 RT 时同样提示「重登换
+  Codex token」。
+
+实现：`regix/services/card_payment.py`（协议链）+ `regix/services/payment_proxy.py`
+（国家匹配出口代理）+ `POST /api/payment/card`（WebUI 入口）。Sentinel 走
+`chatgpt_checkout` flow，复用注册链的 QuickJS 真实 SDK 路径，confirm
+401/403 时重铸一次再试。
 
 **出口 IP 会沿用注册时的代理**：注册用的代理存在 `registered.extra.proxy`，
 支付链接和批量「检查 Plus」在没显式指定代理时都会用它，避免一个号注册在一个 IP、
@@ -425,7 +472,7 @@ API 令牌写入 `Authorization`，客户端会先尝试原始值，遇到 401 �
 | `regix/providers/mail/` | Remail / Outlook / Cloudflare / iCloud 邮箱 provider |
 | `regix/providers/sms/` | SmsBower / HeroSMS / API668、国家映射、工厂与两阶段回调 |
 | `regix/storage/` | SQLite 仓储：号池、registered、代理池、Remail 订单、runs、设置 |
-| `regix/services/` | 注册 worker、自动循环、导出、2FA 服务、支付链接（`payment.py`） |
+| `regix/services/` | 注册 worker、自动循环、导出、2FA 服务、支付链接（`payment.py`）、卡直付（`card_payment.py`） |
 | `regix/api/` | FastAPI app factory 与按领域拆分的 routers |
 | `regix/cli/` | `regix` 命令行入口 |
 | `webui/frontend/` | Vue 3 + Element Plus 前端源码 |
