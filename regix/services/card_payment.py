@@ -486,6 +486,13 @@ def stripe_confirm(
             )
         message = str(error.get("message") or f"Stripe HTTP {response.status_code}")
         decline = error.get("code", "").startswith("card_") or error.get("decline_code")
+        if decline:
+            # decline_code 是「发卡行拒绝（do_not_honor/insufficient_funds…）」
+            # 还是「Stripe Radar 拦截（fraudulent…）」的唯一判据，必须带出来。
+            code = str(error.get("code") or "")
+            decline_code = str(error.get("decline_code") or "")
+            extra = " / ".join(part for part in (code, decline_code) if part)
+            message = f"{message} [{extra}]" if extra else message
         raise CardPaymentError(
             "stripe_card_declined" if decline else "stripe_confirm_failed",
             http_status=int(response.status_code),
@@ -935,7 +942,14 @@ def pay_with_card(
                     plan_key, country, currency_value, amount, promo, card_preview,
                     started, detail_status=str(confirm_status),
                 )
-            raise CardPaymentError("checkout_confirm_no_secret")
+            raise CardPaymentError(
+                "checkout_confirm_no_secret",
+                # 只带状态与响应键名（无敏感值），线上诊断全靠它
+                detail=(
+                    f"confirm status={confirm_status!r} "
+                    f"keys={sorted(confirmed)[:12]}"
+                ),
+            )
 
         # ── 4. Stripe PI confirm → succeeded / next_action(3DS) / 拒卡 ──
         intent_type = _resolve_intent_type(client_secret, confirmed)
