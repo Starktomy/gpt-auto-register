@@ -41,6 +41,7 @@ def api_proxy_test(req: ProxyTestReq):
 
     def _test_one(proxy: str):
         t0 = _t.perf_counter()
+        sess = None
         try:
             sess = create_http_session(proxy=proxy)
             resp = sess.get(test_url, timeout=timeout)
@@ -56,6 +57,12 @@ def api_proxy_test(req: ProxyTestReq):
         except Exception as e:  # noqa: BLE001
             latency = int((_t.perf_counter() - t0) * 1000)
             return {"ok": False, "latency_ms": latency, "error": str(e)[:140]}
+        finally:
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     results = {}
     with ThreadPoolExecutor(max_workers=min(20, len(proxies))) as ex:
@@ -162,6 +169,7 @@ def api_proxy_pool_ipv6_test(req: ProxyIpv6TestReq):
 
     def _test_one(proxy: str):
         t0 = _t.perf_counter()
+        sess = None
         try:
             sess = create_http_session(proxy=proxy)
             resp = sess.get("https://cloudflare.com/cdn-cgi/trace", timeout=timeout)
@@ -192,6 +200,12 @@ def api_proxy_pool_ipv6_test(req: ProxyIpv6TestReq):
                 "ok": False, "ipv6": False, "latency_ms": latency,
                 "error": str(e)[:140],
             }
+        finally:
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     results = {}
     with ThreadPoolExecutor(max_workers=min(10, len(proxies))) as ex:

@@ -94,7 +94,7 @@ class TestExportReq(BaseModel):
 @router.post("/api/settings/export/test")
 def api_test_export(req: TestExportReq):
     """测试 CPA / SUB2API 连通性。"""
-    from ..services import exporter
+    from ...services import exporter
     cfg = db.get_export_internal_config()
     target = (req.target or "").strip().lower()
     try:
@@ -122,7 +122,7 @@ def api_manual_export_to_panel(req: ManualExportReq):
     targets 里选 cpa / sub2api 之一或全部。即使总开关未启用，本接口也会执行
     （只要 URL/密钥 等基础配置已填）。
     """
-    from ..services import exporter
+    from ...services import exporter
     cred = db.get_registered(req.email)
     if not cred:
         raise HTTPException(404, f"未找到已注册账号: {req.email}")
@@ -305,8 +305,6 @@ class CheckPlusReq(BaseModel):
 def api_check_plus(req: CheckPlusReq):
     """Query plan and Plus trial eligibility for registered accounts."""
     from ...services.plan_check import check_registered_plan
-
-    from ...storage import facade as db
 
     results = {}
     for email in dict.fromkeys(req.emails):

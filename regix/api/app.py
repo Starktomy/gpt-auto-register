@@ -62,9 +62,15 @@ async def admin_basic_auth(request: Request, call_next):
 
     client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
-    failures = _AUTH_FAILED_TIMES[client_ip]
+    failures = _AUTH_FAILED_TIMES.get(client_ip)
+    if failures is None:
+        failures = _AUTH_FAILED_TIMES.setdefault(client_ip, deque())
     while failures and now - failures[0] >= _AUTH_FAILURE_WINDOW:
         failures.popleft()
+    # 顺手回收空 deque：这是进程长驻的限流表，不回收的话每个扫过的 IP
+    # 都会永远占一个 entry（公网部署下会被扫成无界 dict）。
+    if not failures and client_ip in _AUTH_FAILED_TIMES and not _AUTH_FAILED_TIMES[client_ip]:
+        del _AUTH_FAILED_TIMES[client_ip]
     if len(failures) >= _AUTH_FAILURE_LIMIT:
         return JSONResponse(
             status_code=429,

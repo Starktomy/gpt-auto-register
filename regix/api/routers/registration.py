@@ -122,6 +122,10 @@ async def api_stream(run_id: str, request: Request):
                     # sentinel: 任务结束
                     yield "event: end\ndata: {}\n\n"
                     break
+                if not msg:
+                    # 心跳空串：只为触发上面的 is_disconnected 检查。
+                    # 不能 yield —— 否则前端日志面板每 60s 多一行空白。
+                    continue
                 if msg.startswith("__EVENT__:"):
                     yield f"event: status\ndata: {msg[len('__EVENT__:'):]}\n\n"
                 else:
