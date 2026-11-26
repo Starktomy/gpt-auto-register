@@ -136,15 +136,31 @@ TOTP enroll 和 activate 接口返回 200 已经是权威成功信号。旧代�
 
 ## 后续候选
 
-按优先级排序：
+按优先级排序（2026-11-26 更新：1/2/4 已落地，见下一节）：
 
-1. 将套餐查询移到 `done` 事件之后。账号在套餐查询前已经可用，前端可以先收 `done`，之后再收 `plan_checked`。
-2. 当 refresh token 和 Codex OAuth 都关闭时，跳过无条件的 `client_auth_session_dump` 请求。该路径当前返回 404，可省一次小网络请求。
+1. ~~将套餐查询移到 `done` 事件之后~~ **已落地**。
+2. ~~关闭全部 token 交换链路时跳过 `client_auth_session_dump`~~ **已落地**。
 3. 在 3400ms 默认值累计 5 个真实成功样本后，再测试 `OPENAI_SENTINEL_BEHAVIOR_MS=3200`。
-4. 将自动跑号固定 3 秒冷却改成 2.5-4.5 秒随机冷却。
+4. ~~自动跑号固定 3 秒冷却改随机~~ **已落地**（2.5-4.5s 抖动，`cool_down_seconds=0` 仍表示不冷却）。
 5. 给失败路径退避加约 ±20% 抖动，例如 warmup、CSRF 403 和 invalid-state 重试。这不会加快成功路径，但能降低并发 worker 的同步特征。
 
-不要做以下优化：
+## 2026-11-26 已落地的优化
+
+以上 1 / 2 / 4 三项已实现，均不触碰注册协议主链路：
+
+| 项 | 实现 | 说明 |
+| --- | --- | --- |
+| 套餐查询后置 | `regix/services/registration.py` | `done` 事件在凭证落库后立刻发出；套餐 GET 与 CPA/SUB2API 导出挪到 `finish_run` 之后。前端先渲染结果，`plan_checked` 与 `export_done` 事件随后到达，`end` 信号仍在全部收尾完成后发出，注册结果页刷新不丢 `plus_check`。 |
+| dump 跳过 | `regix/openai/client.py` | `SKIP_OAUTH_TOKEN_EXCHANGE=1` 且三条 Codex/二次授权链全关时直接短路 `client_auth_session_dump`（该组合下实测固定 404）。registrar 不取 RT 的默认路径命中；取 RT 的 run 与 `codex-login` 链不受影响。 |
+| 冷却抖动 | `regix/services/auto_loop.py` | 默认 3s → 每次 `uniform(2.5, 4.5)`；用户显式填 0 仍为不冷却。取消固定间隔这个批量特征。 |
+
+同一轮还修了三个与耗时无关、但影响长跑稳定性的问题（均有回归测试）：
+
+- `delete_all_registered` 先删后查，已付费账号占用的代理配额永远还不回池子；现在先抓快照再删。
+- `exporter.run_exports` 刷新 Codex token 后不落库，轮换出的旧 RT 立即作废（`refresh_token_reused`）；现在与 payment 链同样立即持久化。
+- auto-loop 等待 run 结束时每秒裸开一个 SQLite 连接且不关闭；Remail 长效订单的复用 claim 非原子，并发 worker 可重复领走同一笔已付费邮箱。两者均已修复。
+
+## 不要做以下优化
 
 - 不要用纯 Python synthetic PoW 替代真实 Sentinel SDK；深层校验会拒绝。
 - 不要跨 flow 或跨 challenge 复用 `request_p`。

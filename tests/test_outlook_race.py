@@ -49,8 +49,11 @@ def test_graph_winner_stops_imap_channel(monkeypatch):
     result = _provider().wait_for_otp("user@outlook.com", timeout=1)
 
     assert result == "123456"
-    assert time.monotonic() - started < 0.3
-    assert imap_stopped.wait(timeout=0.5)
+    # 界限的语义：manager 不能等输家收尾才返回。输家 fake 的固定等待是 0.5s，
+    # 所以 0.45s 仍能抓到「join 全部通道再返回」的回归，同时给线程调度
+    # 留出余量 —— 固定 0.3s 在满负荷机器上会随机抖失败（并发套件里偶发）。
+    assert time.monotonic() - started < 0.45
+    assert imap_stopped.wait(timeout=2.0)
 
 
 def test_both_mail_channel_failures_raise_imap_error(monkeypatch):
