@@ -6,7 +6,7 @@ import random
 import time
 from typing import Optional
 
-from .database import _conn, _lock
+from .database import _conn, _db, _lock
 
 
 # ──────────────────────── 代理池 ────────────────────────
@@ -38,11 +38,9 @@ def _proxy_row_to_dict(row) -> dict:
 
 def list_proxies() -> list[dict]:
     """列出全部代理及其用量状态。"""
-    con = _conn()
-    cur = con.execute(
-        "SELECT * FROM proxy_pool ORDER BY rowid ASC"
-    )
-    return [_proxy_row_to_dict(r) for r in cur.fetchall()]
+    with _db() as con:
+        cur = con.execute("SELECT * FROM proxy_pool ORDER BY rowid ASC")
+        return [_proxy_row_to_dict(r) for r in cur.fetchall()]
 
 
 def replace_proxies(proxies: list[str], *, mode: str = "replace") -> dict:
@@ -64,25 +62,22 @@ def replace_proxies(proxies: list[str], *, mode: str = "replace") -> dict:
         seen.add(s)
         cleaned.append(s)
 
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         now = time.time()
         if mode == "replace":
             # 删掉不在新列表里的
-            if cleaned:
-                placeholders = ",".join("?" for _ in cleaned)
+            for i in range(0, len(cleaned), 500):
+                part = cleaned[i:i + 500]
+                placeholders = ",".join("?" for _ in part)
                 con.execute(
                     f"DELETE FROM proxy_pool WHERE proxy NOT IN ({placeholders})",
-                    cleaned,
+                    part,
                 )
-            else:
-                con.execute("DELETE FROM proxy_pool")
         # 新增（已存在的跳过，保留状态和用量）
-        for s in cleaned:
-            con.execute(
-                "INSERT OR IGNORE INTO proxy_pool(proxy, created_at) VALUES (?, ?)",
-                (s, now),
-            )
+        con.executemany(
+            "INSERT OR IGNORE INTO proxy_pool(proxy, created_at) VALUES (?, ?)",
+            [(s, now) for s in cleaned],
+        )
         con.commit()
 
     items = list_proxies()
@@ -114,8 +109,7 @@ def update_proxy(proxy: str, *, enabled: Optional[bool] = None,
         vals.append(pt)
     if not sets:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             f"UPDATE proxy_pool SET {', '.join(sets)} WHERE proxy=?",
             [*vals, proxy],
@@ -128,16 +122,14 @@ def delete_proxy(proxy: str) -> bool:
     proxy = str(proxy or "").strip()
     if not proxy:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute("DELETE FROM proxy_pool WHERE proxy=?", (proxy,))
         con.commit()
         return cur.rowcount > 0
 
 
 def clear_proxies() -> int:
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute("DELETE FROM proxy_pool")
         con.commit()
         return cur.rowcount
@@ -145,8 +137,7 @@ def clear_proxies() -> int:
 
 def reset_proxy_counts(proxy: Optional[str] = None) -> int:
     """重置用量计数。proxy 为空则重置全部。"""
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         if proxy:
             cur = con.execute(
                 "UPDATE proxy_pool SET used_count=0, failed_count=0 WHERE proxy=?",
@@ -169,8 +160,7 @@ def proxy_used(proxy: str, *, ok: bool) -> bool:
     proxy = str(proxy or "").strip()
     if not proxy:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         if ok:
             con.execute(
                 "UPDATE proxy_pool SET used_count=used_count+1, last_used_at=? "
@@ -195,8 +185,7 @@ def proxy_release(proxy: str) -> bool:
     proxy = str(proxy or "").strip()
     if not proxy:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE proxy_pool SET used_count=MAX(0, used_count-1) WHERE proxy=?",
             (proxy,),
@@ -210,10 +199,10 @@ def find_proxy(proxy: str) -> Optional[dict]:
     proxy = str(proxy or "").strip()
     if not proxy:
         return None
-    con = _conn()
-    cur = con.execute("SELECT * FROM proxy_pool WHERE proxy=?", (proxy,))
-    row = cur.fetchone()
-    return _proxy_row_to_dict(row) if row else None
+    with _db() as con:
+        cur = con.execute("SELECT * FROM proxy_pool WHERE proxy=?", (proxy,))
+        row = cur.fetchone()
+        return _proxy_row_to_dict(row) if row else None
 
 
 def reserve_proxy(proxy: str) -> bool:
@@ -226,8 +215,7 @@ def reserve_proxy(proxy: str) -> bool:
     proxy = str(proxy or "").strip()
     if not proxy:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         rc = con.execute(
             "UPDATE proxy_pool SET used_count=used_count+1, last_used_at=? "
             "WHERE proxy=? AND enabled=1 AND (max_uses=0 OR used_count < max_uses)",
@@ -258,37 +246,35 @@ def pick_proxy() -> str:
 
     池里没有可用代理时返回空串（调用方负责停下并提示）。
     """
-    con = _conn()
-    cur = con.execute(
-        "SELECT * FROM proxy_pool "
-        "WHERE enabled=1 AND (max_uses=0 OR used_count < max_uses) "
-        "ORDER BY used_count ASC, failed_count ASC, rowid ASC"
-    )
-    rows = cur.fetchall()
-    if not rows:
-        return ""
-    # 同分（used_count 相同）的候选里随机挑一个，避免多个 worker 同时挤同一个。
-    best = min(int(r["used_count"] or 0) for r in rows)
-    candidates = [str(r["proxy"]) for r in rows if int(r["used_count"] or 0) == best]
-    if len(candidates) == 1:
-        chosen = candidates[0]
-    else:
-        chosen = str(random.choice(candidates))
+    # 挑选 + 预占必须在同一把锁内完成：select 在锁外读、update 在锁内写的话，
+    # 两个 worker 会同时挑中同一个候选，一个抢到、另一个空手而归（误报"池空"）。
+    with _lock, _db() as con:
+        for _ in range(5):
+            rows = con.execute(
+                "SELECT * FROM proxy_pool "
+                "WHERE enabled=1 AND (max_uses=0 OR used_count < max_uses) "
+                "ORDER BY used_count ASC, failed_count ASC, rowid ASC"
+            ).fetchall()
+            if not rows:
+                return ""
+            # 同分（used_count 相同）的候选里随机挑一个，避免多个 worker 同时挤同一个。
+            best = min(int(r["used_count"] or 0) for r in rows)
+            candidates = [
+                str(r["proxy"]) for r in rows
+                if int(r["used_count"] or 0) == best and str(r["proxy"])
+            ]
+            chosen = candidates[0] if len(candidates) == 1 else str(random.choice(candidates))
 
-    # 预占一格：并发 worker 不会同时挑中同一个代理。
-    # 用 UPDATE ... WHERE used_count < max_uses 保证不会超预，
-    # 条件不满足说明刚被别人抢满 → 这次放弃，让调用方下一轮再取。
-    with _lock:
-        con = _conn()
-        rc = con.execute(
-            "UPDATE proxy_pool SET used_count=used_count+1, last_used_at=? "
-            "WHERE proxy=? AND enabled=1 AND (max_uses=0 OR used_count < max_uses)",
-            (time.time(), chosen),
-        )
-        con.commit()
-        if rc.rowcount == 0:
-            return ""
-    return chosen
+            # 预占一格：条件不满足说明刚被别人抢满 → 重挑一次。
+            rc = con.execute(
+                "UPDATE proxy_pool SET used_count=used_count+1, last_used_at=? "
+                "WHERE proxy=? AND enabled=1 AND (max_uses=0 OR used_count < max_uses)",
+                (time.time(), chosen),
+            )
+            if rc.rowcount == 1:
+                con.commit()
+                return chosen
+        return ""
 
 
 # 被 CF 403 拦截时，静态代理连续被拦多少次就自动停用。
@@ -317,8 +303,7 @@ def mark_proxy_cf_blocked(proxy: str) -> dict:
     proxy = str(proxy or "").strip()
     if not proxy:
         return {"cf_blocked": 0, "auto_disabled": False, "proxy_type": "static"}
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE proxy_pool SET cf_blocked=cf_blocked+1 WHERE proxy=?", (proxy,)
         )
@@ -332,8 +317,7 @@ def mark_proxy_cf_blocked(proxy: str) -> dict:
     ptype = str(row["proxy_type"] or "static")
     auto_disabled = False
     if ptype == "static" and n >= PROXY_CF_BLOCK_THRESHOLD:
-        with _lock:
-            con = _conn()
+        with _lock, _db() as con:
             con.execute(
                 "UPDATE proxy_pool SET enabled=0 WHERE proxy=? AND enabled=1", (proxy,)
             )
@@ -347,8 +331,7 @@ def reset_proxy_cf_blocked(proxy: str) -> bool:
     proxy = str(proxy or "").strip()
     if not proxy:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE proxy_pool SET cf_blocked=0 WHERE proxy=?", (proxy,)
         )
@@ -358,8 +341,7 @@ def reset_proxy_cf_blocked(proxy: str) -> bool:
 
 def reset_all_proxy_cf_blocked() -> int:
     """清零全部代理的 CF 拦截计数。"""
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute("UPDATE proxy_pool SET cf_blocked=0 WHERE cf_blocked>0")
         con.commit()
         return cur.rowcount
@@ -373,8 +355,7 @@ def set_proxy_ipv6_status(proxy: str, status: str) -> bool:
     st = str(status or "untested").strip().lower()
     if st not in ("ok", "fail", "untested"):
         st = "untested"
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE proxy_pool SET ipv6_status=?, ipv6_checked_at=? WHERE proxy=?",
             (st, time.time(), proxy),

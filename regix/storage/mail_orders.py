@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from .database import _conn, _lock, REMAIL_MAX_ATTEMPTS
+from .database import _conn, _db, _lock, REMAIL_MAX_ATTEMPTS
 
 
 def _remail_order_to_dict(row) -> dict:
@@ -39,20 +39,15 @@ def save_remail_order(d: dict) -> None:
     order_no = str(d.get("order_no") or "").strip()
     if not order_no:
         return
-    with _lock:
-        con = _conn()
-        # ⚠️ used_email / disabled / attempt_count 不能被覆盖成默认值：
-        #    这张表用 INSERT OR REPLACE（整行替换），不显式带上就会冲掉
-        #    —— used_email 被冲空 → 那个邮箱会被重复注册；
-        #    disabled 被冲掉 → 手动禁用的订单又会被复用。
-        #    所以先读旧值，没传就沿用。
-        prev_used = ""
-        prev_attempt = 0
-        prev_disabled = 0
+    with _lock, _db() as con:
+        # 先读旧值，没传就沿用。
         row = con.execute(
             "SELECT used_email, attempt_count, disabled FROM remail_orders WHERE order_no=?",
             (order_no,),
         ).fetchone()
+        prev_used = ""
+        prev_attempt = 0
+        prev_disabled = 0
         if row:
             prev_used = (row["used_email"] or "").strip()
             prev_attempt = int(row["attempt_count"] or 0)
@@ -89,23 +84,23 @@ def save_remail_order(d: dict) -> None:
 
 
 def list_remail_orders(limit: int = 200, offset: int = 0) -> list[dict]:
-    con = _conn()
-    cur = con.execute(
-        "SELECT * FROM remail_orders ORDER BY received_at DESC LIMIT ? OFFSET ?",
-        (limit, offset),
-    )
-    return [_remail_order_to_dict(r) for r in cur.fetchall()]
+    with _db() as con:
+        cur = con.execute(
+            "SELECT * FROM remail_orders ORDER BY received_at DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+        return [_remail_order_to_dict(r) for r in cur.fetchall()]
 
 
 def get_remail_order(order_no: str, *, with_token: bool = False) -> Optional[dict]:
-    con = _conn()
-    cur = con.execute(
-        "SELECT * FROM remail_orders WHERE order_no=?", (str(order_no or "").strip(),)
-    )
-    row = cur.fetchone()
-    if not row:
-        return None
-    d = dict(row)
+    with _db() as con:
+        cur = con.execute(
+            "SELECT * FROM remail_orders WHERE order_no=?", (str(order_no or "").strip(),)
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
     if not with_token:
         d["has_token"] = bool(d.get("service_token"))
         d.pop("service_token", None)
@@ -120,8 +115,7 @@ def link_remail_order(order_no: str, email: str) -> bool:
     长效（purchase）订单保持 active（还能重复收件）。
     """
     order_no = str(order_no or "").strip()
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE remail_orders SET used_email=? WHERE order_no=?",
             (str(email or "").strip().lower(), order_no),
@@ -134,8 +128,7 @@ def link_remail_order(order_no: str, email: str) -> bool:
 
 
 def update_remail_order_status(order_no: str, status: str) -> bool:
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE remail_orders SET order_status=? WHERE order_no=?",
             (str(status or "").strip(), str(order_no or "").strip()),
@@ -157,8 +150,7 @@ def set_remail_order_disabled(order_no: str, disabled: bool = True) -> bool:
     order_no = str(order_no or "").strip()
     if not order_no:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE remail_orders SET disabled=? WHERE order_no=?",
             (1 if disabled else 0, order_no),
@@ -176,8 +168,7 @@ def delete_remail_order(order_no: str) -> bool:
     order_no = str(order_no or "").strip()
     if not order_no:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "DELETE FROM remail_orders WHERE order_no=?", (order_no,)
         )
@@ -190,26 +181,30 @@ def delete_remail_orders(order_nos: list[str]) -> int:
     cleaned = [str(o or "").strip() for o in (order_nos or []) if str(o or "").strip()]
     if not cleaned:
         return 0
-    with _lock:
-        con = _conn()
-        placeholders = ",".join("?" * len(cleaned))
-        cur = con.execute(
-            f"DELETE FROM remail_orders WHERE order_no IN ({placeholders})", cleaned
-        )
+    total = 0
+    with _lock, _db() as con:
+        CHUNK = 500
+        for i in range(0, len(cleaned), CHUNK):
+            part = cleaned[i:i + CHUNK]
+            placeholders = ",".join("?" * len(part))
+            cur = con.execute(
+                f"DELETE FROM remail_orders WHERE order_no IN ({placeholders})", part
+            )
+            total += cur.rowcount
         con.commit()
-        return cur.rowcount
+        return total
 
 
 def find_remail_order_by_email(email: str) -> Optional[dict]:
-    con = _conn()
-    cur = con.execute(
-        "SELECT * FROM remail_orders WHERE email=? ORDER BY received_at DESC LIMIT 1",
-        (str(email or "").strip().lower(),),
-    )
-    row = cur.fetchone()
-    if not row:
-        return None
-    d = dict(row)
+    with _db() as con:
+        cur = con.execute(
+            "SELECT * FROM remail_orders WHERE email=? ORDER BY received_at DESC LIMIT 1",
+            (str(email or "").strip().lower(),),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
     d["has_token"] = bool(d.get("service_token"))
     d.pop("service_token", None)
     return d
@@ -237,6 +232,11 @@ def claim_reusable_remail_order(
 
     挑哪一笔：最早下的一笔（received_at 升序）—— 优先把已经付过钱的用掉，
     避免囤着一堆闲置订单还继续买新的。
+
+    ⚠️ 原子性：挑选和 attempt_count+1 在同一把锁里完成。
+    auto_loop 并发跑多个 worker 时，非原子的"先 SELECT 再由调用方计数"会让
+    两个 worker 同时领到**同一笔已付费邮箱** —— 同一个地址注册两次必然
+    有一次白跑。这里用条件 UPDATE 抢占：抢到才算领走。
     """
     mode = str(service_mode or "purchase").strip().lower()
     if mode != "purchase":
@@ -245,7 +245,6 @@ def claim_reusable_remail_order(
     sf = str(suffix or "").strip()
     pid = project_id
 
-    con = _conn()
     sql = (
         "SELECT * FROM remail_orders "
         "WHERE service_mode='purchase' "
@@ -264,11 +263,25 @@ def claim_reusable_remail_order(
         params.append(int(pid))
     sql += " ORDER BY received_at ASC LIMIT 1"
 
-    cur = con.execute(sql, params)
-    row = cur.fetchone()
-    if not row:
-        return None
-    return dict(row)
+    with _lock, _db() as con:
+        row = con.execute(sql, params).fetchone()
+        if not row:
+            return None
+        # 抢占 = 立刻把这次尝试记到订单上（条件里再校验一次 attempt 上限，
+        # rowcount=0 说明刚被并发 worker 抢走/用满 → 本次领不到）。
+        rc = con.execute(
+            "UPDATE remail_orders SET attempt_count=COALESCE(attempt_count,0)+1 "
+            "WHERE order_no=? AND (used_email IS NULL OR used_email='') "
+            "AND COALESCE(attempt_count, 0) < ?",
+            (row["order_no"], max(1, int(max_attempts))),
+        )
+        con.commit()
+        if rc.rowcount != 1:
+            return None
+        claimed = dict(con.execute(
+            "SELECT * FROM remail_orders WHERE order_no=?", (row["order_no"],)
+        ).fetchone())
+    return claimed
 
 
 def mark_remail_order_attempt(order_no: str, ok: bool, error: str = "") -> bool:
@@ -280,8 +293,7 @@ def mark_remail_order_attempt(order_no: str, ok: bool, error: str = "") -> bool:
     order_no = str(order_no or "").strip()
     if not order_no:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         if ok:
             cur = con.execute(
                 "UPDATE remail_orders SET attempt_count=COALESCE(attempt_count,0)+1, "
@@ -315,8 +327,7 @@ def _consume_short_lived_order(order_no: str) -> bool:
     order_no = str(order_no or "").strip()
     if not order_no:
         return False
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "UPDATE remail_orders SET order_status='consumed' "
             "WHERE order_no=? AND service_mode='code' "

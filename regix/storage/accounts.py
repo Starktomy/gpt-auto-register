@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from .database import _conn, _lock
+from .database import _conn, _db, _lock
 
 
 # ──────────────────────── outlook 号池 ────────────────────────
@@ -35,8 +35,7 @@ def import_accounts(text: str, kind: str = "") -> dict:
     rows = parse_lines(text, kind)
     now = time.time()
     inserted = updated = skipped = 0
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         for r in rows:
             row_kind = r.get("kind") or kind or "outlook"
             # 凭证并集：不同 provider 用不同子集，没有的留空字符串
@@ -78,7 +77,6 @@ def import_accounts(text: str, kind: str = "") -> dict:
 
 
 def count_accounts(status: str = "", kind: str = "") -> int:
-    con = _conn()
     sql = "SELECT COUNT(*) FROM outlook_accounts"
     where, args = [], []
     if status:
@@ -89,13 +87,13 @@ def count_accounts(status: str = "", kind: str = "") -> int:
         args.append(kind.strip().lower())
     if where:
         sql += " WHERE " + " AND ".join(where)
-    return con.execute(sql, args).fetchone()[0]
+    with _db() as con:
+        return con.execute(sql, args).fetchone()[0]
 
 
 def list_accounts(
     status: str = "", limit: int = 50, offset: int = 0, kind: str = ""
 ) -> list[dict]:
-    con = _conn()
     sql = "SELECT * FROM outlook_accounts"
     where, args = [], []
     if status:
@@ -108,17 +106,19 @@ def list_accounts(
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY imported_at DESC LIMIT ? OFFSET ?"
     args += [limit, offset]
-    return [dict(r) for r in con.execute(sql, args).fetchall()]
+    with _db() as con:
+        return [dict(r) for r in con.execute(sql, args).fetchall()]
 
 
 def stats_by_kind() -> dict:
     """按邮箱类型分组统计，给 WebUI 顶部展示"每种邮箱各有多少号"。"""
-    con = _conn()
-    cur = con.execute(
-        "SELECT kind, status, COUNT(*) AS n FROM outlook_accounts GROUP BY kind, status"
-    )
+    with _db() as con:
+        cur = con.execute(
+            "SELECT kind, status, COUNT(*) AS n FROM outlook_accounts GROUP BY kind, status"
+        )
+        rows = cur.fetchall()
     out: dict[str, dict] = {}
-    for r in cur.fetchall():
+    for r in rows:
         k = r["kind"] or "outlook"
         slot = out.setdefault(
             k, {"available": 0, "in_use": 0, "done": 0, "failed": 0, "total": 0}
@@ -129,10 +129,10 @@ def stats_by_kind() -> dict:
 
 
 def get_account(email: str) -> Optional[dict]:
-    con = _conn()
-    cur = con.execute("SELECT * FROM outlook_accounts WHERE email=?", (email.lower(),))
-    row = cur.fetchone()
-    return dict(row) if row else None
+    with _db() as con:
+        cur = con.execute("SELECT * FROM outlook_accounts WHERE email=?", (email.lower(),))
+        row = cur.fetchone()
+        return dict(row) if row else None
 
 
 def claim_account(email: str) -> Optional[dict]:
@@ -147,8 +147,7 @@ def claim_account(email: str) -> Optional[dict]:
     email = (email or "").strip().lower()
     if not email:
         return None
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cur = con.execute(
             "SELECT * FROM outlook_accounts WHERE email=? AND status IN ('available', 'failed')",
             (email,),
@@ -177,8 +176,7 @@ def claim_next(kind: str = "") -> Optional[dict]:
     但当前配置选了哪种，就只 claim 哪种，不会串。
     """
     k = (kind or "").strip().lower()
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         for _ in range(50):  # 有限重试，避免并发抢号时无限递归爆栈
             if k:
                 cur = con.execute(
@@ -207,8 +205,7 @@ def claim_next(kind: str = "") -> Optional[dict]:
 
 
 def mark_done(email: str) -> None:
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         con.execute(
             "UPDATE outlook_accounts SET status='done', finished_at=?, fail_reason=NULL WHERE email=?",
             (time.time(), email.lower()),
@@ -217,8 +214,7 @@ def mark_done(email: str) -> None:
 
 
 def mark_failed(email: str, reason: str = "") -> None:
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         con.execute(
             "UPDATE outlook_accounts SET status='failed', finished_at=?, fail_reason=? WHERE email=?",
             (time.time(), (reason or "")[:500], email.lower()),
@@ -228,8 +224,7 @@ def mark_failed(email: str, reason: str = "") -> None:
 
 def release_unused(email: str) -> None:
     """claim 后没真注册（异常 / 用户取消）→ 还回 available。"""
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         con.execute(
             "UPDATE outlook_accounts SET status='available', claimed_at=NULL "
             "WHERE email=? AND status='in_use'",
@@ -243,8 +238,7 @@ def reset_to_available(email: str) -> bool:
 
     场景：注册成功但 refresh_token 没拿到，主人想重新跑一遍这个号。
     """
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         rc = con.execute(
             "UPDATE outlook_accounts SET status='available', claimed_at=NULL, "
             "finished_at=NULL, fail_reason=NULL "
@@ -257,18 +251,23 @@ def reset_to_available(email: str) -> bool:
 
 def bulk_reset_to_available(emails: list[str]) -> int:
     """批量重置多个号。返回实际被改的行数。"""
-    if not emails:
+    cleaned = [e.strip().lower() for e in (emails or []) if e and e.strip()]
+    if not cleaned:
         return 0
-    with _lock:
-        con = _conn()
-        rc = con.execute(
-            f"UPDATE outlook_accounts SET status='available', claimed_at=NULL, "
-            f"finished_at=NULL, fail_reason=NULL "
-            f"WHERE lower(email) IN ({','.join(['lower(?)'] * len(emails))})",
-            emails,
-        )
+    total = 0
+    with _lock, _db() as con:
+        for i in range(0, len(cleaned), 500):
+            part = cleaned[i:i + 500]
+            placeholders = ",".join("?" * len(part))
+            rc = con.execute(
+                f"UPDATE outlook_accounts SET status='available', claimed_at=NULL, "
+                f"finished_at=NULL, fail_reason=NULL "
+                f"WHERE lower(email) IN ({placeholders})",
+                part,
+            )
+            total += rc.rowcount
         con.commit()
-        return rc.rowcount
+        return total
 
 
 def reset_failed_to_available() -> int:
@@ -276,8 +275,7 @@ def reset_failed_to_available() -> int:
 
     场景：代理短暂抽风导致一波号被冤枉标 failed，主人想给它们一次机会。
     """
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         rc = con.execute(
             "UPDATE outlook_accounts SET status='available', fail_reason=NULL, "
             "finished_at=NULL WHERE status='failed'"
@@ -291,8 +289,7 @@ def release_stale_in_use(stale_seconds: float = 1800) -> int:
 
     场景：上次 webui 强退/进程崩溃，号卡在 in_use 永远不释放。默认 30 分钟。
     """
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         cutoff = time.time() - stale_seconds
         rc = con.execute(
             "UPDATE outlook_accounts SET status='available', claimed_at=NULL "
@@ -304,8 +301,7 @@ def release_stale_in_use(stale_seconds: float = 1800) -> int:
 
 
 def delete_account(email: str) -> bool:
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         rc = con.execute("DELETE FROM outlook_accounts WHERE email=?", (email.lower(),))
         con.commit()
         return rc.rowcount > 0
@@ -318,8 +314,7 @@ def delete_accounts_by_status(status: str) -> int:
     s = (status or "").strip().lower()
     if s not in valid:
         return 0
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         if s == "all":
             rc = con.execute("DELETE FROM outlook_accounts")
         else:
@@ -333,24 +328,28 @@ def delete_accounts_by_emails(emails: list[str]) -> int:
     cleaned = [e.strip().lower() for e in (emails or []) if e and e.strip()]
     if not cleaned:
         return 0
-    with _lock:
-        con = _conn()
-        placeholders = ",".join("?" * len(cleaned))
-        rc = con.execute(
-            f"DELETE FROM outlook_accounts WHERE email IN ({placeholders})",
-            cleaned,
-        )
+    total = 0
+    with _lock, _db() as con:
+        for i in range(0, len(cleaned), 500):
+            part = cleaned[i:i + 500]
+            placeholders = ",".join("?" * len(part))
+            rc = con.execute(
+                f"DELETE FROM outlook_accounts WHERE email IN ({placeholders})",
+                part,
+            )
+            total += rc.rowcount
         con.commit()
-        return rc.rowcount
+        return total
 
 
 def stats() -> dict:
-    con = _conn()
-    cur = con.execute(
-        "SELECT status, COUNT(*) AS n FROM outlook_accounts GROUP BY status"
-    )
+    with _db() as con:
+        cur = con.execute(
+            "SELECT status, COUNT(*) AS n FROM outlook_accounts GROUP BY status"
+        )
+        rows = cur.fetchall()
     out = {"available": 0, "in_use": 0, "done": 0, "failed": 0, "total": 0}
-    for r in cur.fetchall():
+    for r in rows:
         out[r["status"]] = r["n"]
         out["total"] += r["n"]
     return out

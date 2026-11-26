@@ -85,6 +85,7 @@ from .registered import (
 from .runs import (
     create_run,
     finish_run,
+    get_run,
     list_runs,
 )
 from .settings import (
@@ -139,6 +140,7 @@ __all__ = [
     "get_prefs",
     "get_registered",
     "get_remail_order",
+    "get_run",
     "get_secret_setting",
     "get_setting",
     "get_sms_config",

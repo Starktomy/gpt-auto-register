@@ -47,11 +47,24 @@ def _conn() -> sqlite3.Connection:
     con = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA busy_timeout=30000")
     return con
 
 
+def _db():
+    """Context manager that opens and reliably closes a SQLite connection."""
+    from contextlib import closing
+
+    return closing(_conn())
+
+
 def init_db():
-    con = _conn()
+    with _db() as con:
+        _init_db_on(con)
+
+
+def _init_db_on(con: sqlite3.Connection) -> None:
     con.executescript("""
         CREATE TABLE IF NOT EXISTS outlook_accounts (
             email           TEXT PRIMARY KEY,
@@ -232,3 +245,14 @@ def init_db():
     if "totp_factor_id" not in reg_cols:
         con.execute("ALTER TABLE registered ADD COLUMN totp_factor_id TEXT")
         con.commit()
+
+    # 高频查询索引（排序/筛选/回查）
+    con.executescript("""
+        CREATE INDEX IF NOT EXISTS idx_registered_created_at ON registered(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+        CREATE INDEX IF NOT EXISTS idx_remail_orders_email ON remail_orders(email);
+        CREATE INDEX IF NOT EXISTS idx_remail_orders_received_at ON remail_orders(received_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_proxy_pool_pick ON proxy_pool(enabled, used_count, failed_count);
+    """)
+    con.commit()

@@ -4,26 +4,52 @@ from __future__ import annotations
 
 import json
 
-from .database import _conn, _lock
+from .database import _conn, _db, _lock
 
 
 # ──────────────────────── settings (KV) ────────────────────────
 
 
 def get_setting(key: str, default: str = "") -> str:
-    con = _conn()
-    cur = con.execute("SELECT value FROM settings WHERE key=?", (key,))
-    row = cur.fetchone()
-    return row["value"] if row else default
+    with _db() as con:
+        cur = con.execute("SELECT value FROM settings WHERE key=?", (key,))
+        row = cur.fetchone()
+        return row["value"] if row else default
 
 
 def set_setting(key: str, value) -> None:
-    with _lock:
-        con = _conn()
+    with _lock, _db() as con:
         con.execute(
             "INSERT INTO settings(key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, str(value)),
+        )
+        con.commit()
+
+
+def _get_settings_map(keys: list[str] | tuple[str, ...]) -> dict[str, str]:
+    """Read multiple settings keys in a single SQLite round trip."""
+    cleaned = [k for k in dict.fromkeys(keys) if k]
+    if not cleaned:
+        return {}
+    placeholders = ",".join("?" * len(cleaned))
+    with _db() as con:
+        rows = con.execute(
+            f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+            cleaned,
+        ).fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+
+def _set_settings_batch(items: dict[str, str]) -> None:
+    """Write multiple settings keys atomically in a single transaction."""
+    if not items:
+        return
+    with _lock, _db() as con:
+        con.executemany(
+            "INSERT INTO settings(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [(k, str(v)) for k, v in items.items()],
         )
         con.commit()
 
@@ -45,14 +71,28 @@ def get_prefs() -> dict:
 
 def save_prefs(patch: dict) -> dict:
     """Merge one preference patch and return the complete stored value."""
-    data = get_prefs()
     if not isinstance(patch, dict):
         patch = {}
-    for k, v in patch.items():
-        if not isinstance(k, str) or not k:
-            continue
-        data[k] = v
-    set_setting("prefs", json.dumps(data, ensure_ascii=False))
+    with _lock, _db() as con:
+        row = con.execute("SELECT value FROM settings WHERE key='prefs'").fetchone()
+        data: dict = {}
+        if row and row["value"]:
+            try:
+                loaded = json.loads(row["value"])
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        for k, v in patch.items():
+            if not isinstance(k, str) or not k:
+                continue
+            data[k] = v
+        con.execute(
+            "INSERT INTO settings(key, value) VALUES ('prefs', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(data, ensure_ascii=False),),
+        )
+        con.commit()
     return data
 
 
@@ -67,14 +107,17 @@ def get_mail_config() -> dict:
     """
     from regix.providers.mail import list_providers
 
-    out = {"mail_source": get_setting("mail_source", "outlook")}
-    for p in list_providers():
+    providers = list_providers()
+    keys = ["mail_source"] + [f["key"] for p in providers for f in p["config_fields"]]
+    vals = _get_settings_map(keys)
+    out = {"mail_source": vals.get("mail_source", "outlook")}
+    for p in providers:
         for f in p["config_fields"]:
             key = f["key"]
             if f.get("type") == "password":
-                out[key] = "***" if get_setting(key) else ""
+                out[key] = "***" if vals.get(key) else ""
             else:
-                out[key] = get_setting(key, "")
+                out[key] = vals.get(key, "")
     return out
 
 
@@ -88,10 +131,11 @@ def save_mail_config(data: dict) -> None:
     """
     from regix.providers.mail import get_provider_class, list_providers
 
+    batch: dict[str, str] = {}
     if "mail_source" in data:
         src = str(data["mail_source"]).strip().lower()
         get_provider_class(src)  # 未注册的 kind 会抛 MailProviderError
-        set_setting("mail_source", src)
+        batch["mail_source"] = src
 
     # 按 provider 声明的字段保存，加新邮箱时这里零改动
     for p in list_providers():
@@ -103,7 +147,8 @@ def save_mail_config(data: dict) -> None:
             if f.get("type") == "password":
                 if not val or val == "***":
                     continue  # 没填 / 是掩码 → 保持原值
-            set_setting(key, str(val).strip())
+            batch[key] = str(val).strip()
+    _set_settings_batch(batch)
 
 
 def get_secret_setting(key: str) -> str:
@@ -119,10 +164,13 @@ def get_mail_settings() -> dict:
     """
     from regix.providers.mail import list_providers
 
-    out = {"mail_source": get_setting("mail_source", "outlook")}
-    for p in list_providers():
+    providers = list_providers()
+    keys = ["mail_source"] + [f["key"] for p in providers for f in p["config_fields"]]
+    vals = _get_settings_map(keys)
+    out = {"mail_source": vals.get("mail_source", "outlook")}
+    for p in providers:
         for f in p["config_fields"]:
-            out[f["key"]] = get_setting(f["key"], "")
+            out[f["key"]] = vals.get(f["key"], "")
     return out
 
 
@@ -132,6 +180,29 @@ def get_cf_admin_token() -> str:
 
 
 # ──────────────────────── SMS 接码配置 ────────────────────────
+
+
+_SMS_DEFAULTS = {
+    "sms_enabled": "0",
+    "sms_provider": "smsbower",
+    "sms_api_key": "",
+    "sms_country": "52",
+    "sms_service": "dr",
+    "sms_max_price": "",
+    "sms_fixed_price": "",
+    "sms_reuse_phone": "0",
+    "sms_phone_success_max": "3",
+    "sms_auto_country": "0",
+    "sms_strict_whitelist": "0",
+    "sms_allowed_countries": "",
+    "sms_auto_min_stock": "20",
+    "sms_auto_max_price": "",
+    "sms_max_phone_attempts": "",
+    "sms_per_phone_timeout": "80",
+    "sms668_prefix": "",
+    "sms668_base_url": "",
+    "sms668_auth_scheme": "raw",
+}
 
 
 def get_sms_config() -> dict:
@@ -151,38 +222,22 @@ def get_sms_config() -> dict:
     sms668_base_url:    API668 服务地址（空 = https://api668.com）
     sms668_auth_scheme: API668 Authorization 格式（raw / bearer）
     """
-    return {
-        "sms_enabled":             get_setting("sms_enabled", "0"),
-        "sms_provider":            get_setting("sms_provider", "smsbower"),
-        "sms_api_key":             "***" if get_setting("sms_api_key") else "",
-        "sms_country":             get_setting("sms_country", "52"),
-        "sms_service":             get_setting("sms_service", "dr"),
-        "sms_max_price":           get_setting("sms_max_price", ""),
-        "sms_fixed_price":         get_setting("sms_fixed_price", ""),
-        "sms_reuse_phone":         get_setting("sms_reuse_phone", "0"),
-        "sms_phone_success_max":   get_setting("sms_phone_success_max", "3"),
-        "sms_auto_country":        get_setting("sms_auto_country", "0"),
-        "sms_strict_whitelist":    get_setting("sms_strict_whitelist", "0"),
-        "sms_allowed_countries":   get_setting("sms_allowed_countries", ""),
-        "sms_auto_min_stock":      get_setting("sms_auto_min_stock", "20"),
-        "sms_auto_max_price":      get_setting("sms_auto_max_price", ""),
-        "sms_max_phone_attempts":  get_setting("sms_max_phone_attempts", ""),
-        "sms_per_phone_timeout":   get_setting("sms_per_phone_timeout", "80"),
-        "sms668_prefix":           get_setting("sms668_prefix", ""),
-        "sms668_base_url":         get_setting("sms668_base_url", ""),
-        "sms668_auth_scheme":      get_setting("sms668_auth_scheme", "raw"),
-    }
+    vals = _get_settings_map(list(_SMS_DEFAULTS.keys()))
+    out = {k: vals.get(k, default) for k, default in _SMS_DEFAULTS.items()}
+    out["sms_api_key"] = "***" if vals.get("sms_api_key") else ""
+    return out
 
 
 def save_sms_config(data: dict) -> None:
     """保存 SMS 配置。sms_api_key 传 '***' 表示不修改。"""
+    batch: dict[str, str] = {}
     # 校验 provider
     valid_providers = {"smsbower", "herosms", "api668"}
     if "sms_provider" in data:
         p = str(data["sms_provider"]).strip().lower()
         if p not in valid_providers:
             p = "smsbower"
-        set_setting("sms_provider", p)
+        batch["sms_provider"] = p
     # 字符串字段直接落
     for key in (
         "sms_country", "sms_service", "sms_max_price", "sms_fixed_price",
@@ -192,47 +247,45 @@ def save_sms_config(data: dict) -> None:
         "sms668_prefix", "sms668_base_url", "sms668_auth_scheme",
     ):
         if key in data:
-            set_setting(key, str(data[key]).strip())
+            batch[key] = str(data[key]).strip()
     # 布尔字段（前端传 '0'/'1' 或 bool）
     for key in ("sms_enabled", "sms_reuse_phone", "sms_auto_country", "sms_strict_whitelist"):
         if key in data:
             v = data[key]
             if isinstance(v, bool):
-                set_setting(key, "1" if v else "0")
+                batch[key] = "1" if v else "0"
             else:
                 s = str(v).strip().lower()
-                set_setting(key, "1" if s in ("1", "true", "yes", "on") else "0")
+                batch[key] = "1" if s in ("1", "true", "yes", "on") else "0"
     # API key（'***' 不修改）
     if data.get("sms_api_key") and data["sms_api_key"] != "***":
-        set_setting("sms_api_key", str(data["sms_api_key"]).strip())
+        batch["sms_api_key"] = str(data["sms_api_key"]).strip()
+    _set_settings_batch(batch)
 
 
 def get_sms_internal_config() -> dict:
     """内部用：拿明文 sms_api_key,供 sms_provider 实例化使用。"""
-    return {
-        "sms_enabled":             get_setting("sms_enabled", "0") in ("1", "true"),
-        "sms_provider":            get_setting("sms_provider", "smsbower"),
-        "sms_api_key":             get_setting("sms_api_key", ""),
-        "sms_country":             get_setting("sms_country", "52"),
-        "sms_service":             get_setting("sms_service", "dr"),
-        "sms_max_price":           get_setting("sms_max_price", ""),
-        "sms_fixed_price":         get_setting("sms_fixed_price", ""),
-        "sms_reuse_phone":         get_setting("sms_reuse_phone", "0") in ("1", "true"),
-        "sms_phone_success_max":   get_setting("sms_phone_success_max", "3"),
-        "sms_auto_country":        get_setting("sms_auto_country", "0") in ("1", "true"),
-        "sms_strict_whitelist":    get_setting("sms_strict_whitelist", "0") in ("1", "true"),
-        "sms_allowed_countries":   get_setting("sms_allowed_countries", ""),
-        "sms_auto_min_stock":      get_setting("sms_auto_min_stock", "20"),
-        "sms_auto_max_price":      get_setting("sms_auto_max_price", ""),
-        "sms_max_phone_attempts":  get_setting("sms_max_phone_attempts", ""),
-        "sms_per_phone_timeout":   get_setting("sms_per_phone_timeout", "80"),
-        "sms668_prefix":           get_setting("sms668_prefix", ""),
-        "sms668_base_url":         get_setting("sms668_base_url", ""),
-        "sms668_auth_scheme":      get_setting("sms668_auth_scheme", "raw"),
-    }
+    vals = _get_settings_map(list(_SMS_DEFAULTS.keys()))
+    out = {k: vals.get(k, default) for k, default in _SMS_DEFAULTS.items()}
+    for bool_key in ("sms_enabled", "sms_reuse_phone", "sms_auto_country", "sms_strict_whitelist"):
+        out[bool_key] = out[bool_key] in ("1", "true")
+    return out
 
 
 # ──────────────────────── 自动导出配置 (CPA / SUB2API) ────────────────────────
+
+
+_EXPORT_KEYS = (
+    "export_cpa_enabled",
+    "export_cpa_url",
+    "export_cpa_mgmt_key",
+    "export_cpa_timeout",
+    "export_sub2api_enabled",
+    "export_sub2api_url",
+    "export_sub2api_api_key",
+    "export_sub2api_group_ids",
+    "export_sub2api_timeout",
+)
 
 
 def get_export_config() -> dict:
@@ -242,23 +295,25 @@ def get_export_config() -> dict:
       cpa_mgmt_key / sub2api_api_key 已设置时返回 '***'，未设置返回 ''。
       保存时传 '***' 代表不修改。
     """
+    vals = _get_settings_map(_EXPORT_KEYS)
     return {
         # CPA
-        "cpa_enabled":     get_setting("export_cpa_enabled", "0"),
-        "cpa_url":         get_setting("export_cpa_url", ""),
-        "cpa_mgmt_key":    "***" if get_setting("export_cpa_mgmt_key") else "",
-        "cpa_timeout":     get_setting("export_cpa_timeout", "30"),
+        "cpa_enabled":     vals.get("export_cpa_enabled", "0"),
+        "cpa_url":         vals.get("export_cpa_url", ""),
+        "cpa_mgmt_key":    "***" if vals.get("export_cpa_mgmt_key") else "",
+        "cpa_timeout":     vals.get("export_cpa_timeout", "30"),
         # SUB2API
-        "sub2api_enabled":    get_setting("export_sub2api_enabled", "0"),
-        "sub2api_url":        get_setting("export_sub2api_url", ""),
-        "sub2api_api_key":    "***" if get_setting("export_sub2api_api_key") else "",
-        "sub2api_group_ids":  get_setting("export_sub2api_group_ids", "2"),
-        "sub2api_timeout":    get_setting("export_sub2api_timeout", "30"),
+        "sub2api_enabled":    vals.get("export_sub2api_enabled", "0"),
+        "sub2api_url":        vals.get("export_sub2api_url", ""),
+        "sub2api_api_key":    "***" if vals.get("export_sub2api_api_key") else "",
+        "sub2api_group_ids":  vals.get("export_sub2api_group_ids", "2"),
+        "sub2api_timeout":    vals.get("export_sub2api_timeout", "30"),
     }
 
 
 def save_export_config(data: dict) -> None:
     """保存导出配置。密文字段传 '***' 表示不修改。"""
+    batch: dict[str, str] = {}
     # 布尔开关
     for key_in, key_out in (
         ("cpa_enabled",     "export_cpa_enabled"),
@@ -267,10 +322,10 @@ def save_export_config(data: dict) -> None:
         if key_in in data:
             v = data[key_in]
             if isinstance(v, bool):
-                set_setting(key_out, "1" if v else "0")
+                batch[key_out] = "1" if v else "0"
             else:
                 s = str(v).strip().lower()
-                set_setting(key_out, "1" if s in ("1", "true", "yes", "on") else "0")
+                batch[key_out] = "1" if s in ("1", "true", "yes", "on") else "0"
     # 字符串字段（明文）
     for key_in, key_out in (
         ("cpa_url",            "export_cpa_url"),
@@ -280,12 +335,13 @@ def save_export_config(data: dict) -> None:
         ("sub2api_timeout",    "export_sub2api_timeout"),
     ):
         if key_in in data:
-            set_setting(key_out, str(data[key_in] or "").strip())
+            batch[key_out] = str(data[key_in] or "").strip()
     # 密文字段（'***' 不修改）
     if data.get("cpa_mgmt_key") and data["cpa_mgmt_key"] != "***":
-        set_setting("export_cpa_mgmt_key", str(data["cpa_mgmt_key"]).strip())
+        batch["export_cpa_mgmt_key"] = str(data["cpa_mgmt_key"]).strip()
     if data.get("sub2api_api_key") and data["sub2api_api_key"] != "***":
-        set_setting("export_sub2api_api_key", str(data["sub2api_api_key"]).strip())
+        batch["export_sub2api_api_key"] = str(data["sub2api_api_key"]).strip()
+    _set_settings_batch(batch)
 
 
 def get_export_internal_config() -> dict:
@@ -293,17 +349,18 @@ def get_export_internal_config() -> dict:
 
     返回两个子配置 dict，可分别传给 exporter.export_to_cpa / export_to_sub2api。
     """
+    vals = _get_settings_map(_EXPORT_KEYS)
     cpa = {
-        "enabled":      get_setting("export_cpa_enabled", "0") in ("1", "true"),
-        "cpa_url":      get_setting("export_cpa_url", ""),
-        "cpa_mgmt_key": get_setting("export_cpa_mgmt_key", ""),
-        "cpa_timeout":  get_setting("export_cpa_timeout", "30"),
+        "enabled":      vals.get("export_cpa_enabled", "0") in ("1", "true"),
+        "cpa_url":      vals.get("export_cpa_url", ""),
+        "cpa_mgmt_key": vals.get("export_cpa_mgmt_key", ""),
+        "cpa_timeout":  vals.get("export_cpa_timeout", "30"),
     }
     sub2api = {
-        "enabled":            get_setting("export_sub2api_enabled", "0") in ("1", "true"),
-        "sub2api_url":        get_setting("export_sub2api_url", ""),
-        "sub2api_api_key":    get_setting("export_sub2api_api_key", ""),
-        "sub2api_group_ids":  get_setting("export_sub2api_group_ids", "2"),
-        "sub2api_timeout":    get_setting("export_sub2api_timeout", "30"),
+        "enabled":            vals.get("export_sub2api_enabled", "0") in ("1", "true"),
+        "sub2api_url":        vals.get("export_sub2api_url", ""),
+        "sub2api_api_key":    vals.get("export_sub2api_api_key", ""),
+        "sub2api_group_ids":  vals.get("export_sub2api_group_ids", "2"),
+        "sub2api_timeout":    vals.get("export_sub2api_timeout", "30"),
     }
     return {"cpa": cpa, "sub2api": sub2api}
