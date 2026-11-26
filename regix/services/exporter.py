@@ -630,6 +630,23 @@ def run_exports(cred: dict, *,
     try:
         log("[exporter] 用 refresh_token 换新的 Codex access_token...", "info")
         fresh = refresh_codex_token(cred.get("refresh_token", ""))
+        # ⚠️ refresh grant 会**轮换** refresh_token：旧 RT 当场作废。
+        #    任何刷新方都必须立刻把新 token 落库（AGENTS.md 2.13 的口径，
+        #    payment.py 那条链是这么做的；这里以前漏了 —— 导出一次，
+        #    库里存的 RT 就变成 refresh_token_reused 的死 token，
+        #    下次生成支付链接直接 codex_token_refresh_failed）。
+        try:
+            from regix.storage import facade as db
+
+            db.update_registered_tokens(
+                str(cred.get("email") or ""),
+                access_token=str(fresh.get("access_token") or ""),
+                refresh_token=str(fresh.get("refresh_token") or "") or None,
+                id_token=str(fresh.get("id_token") or "") or None,
+            )
+            log("[exporter] 轮换后的 refresh_token 已落库", "ok")
+        except Exception as exc:  # noqa: BLE001 - 落库失败不阻断导出，但必须让人看见
+            log(f"[exporter] ⚠️ 新 token 落库失败（库里仍是旧 RT，下次刷新可能报 reused）: {exc}", "warn")
         cred = {
             **cred,
             "access_token":  fresh["access_token"],

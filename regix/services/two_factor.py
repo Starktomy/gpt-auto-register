@@ -438,6 +438,17 @@ def add_totp_2fa(
     extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
     effective_proxy = str(proxy or "").strip() or str(extra.get("proxy") or "").strip()
 
+    def _close_flow(flow) -> None:
+        """释放重登链路占住的 HTTP 会话（curl_cffi 连接池不关会一直挂着）。"""
+        try:
+            session = getattr(flow, "session", None)
+            if session is not None:
+                close = getattr(session, "close", None)
+                if callable(close):
+                    close()
+        except Exception:
+            pass
+
     try:
         flow, result, _row = login_and_exchange(
             normalized, proxy=effective_proxy, otp_timeout=otp_timeout, save=True
@@ -451,87 +462,90 @@ def add_totp_2fa(
         logger.warning("[2fa] %s 重登异常: %s", normalized, exc)
         return {"ok": False, "reason": "login_failed", "email": normalized}
 
-    at = str(result.get("access_token") or "").strip()
-    if not at:
-        return {"ok": False, "reason": "login_failed", "email": normalized}
+    try:
+        at = str(result.get("access_token") or "").strip()
+        if not at:
+            return {"ok": False, "reason": "login_failed", "email": normalized}
 
-    base = "https://chatgpt.com/backend-api/accounts"
+        base = "https://chatgpt.com/backend-api/accounts"
 
-    def _headers(path: str) -> dict:
-        headers = flow._common_headers(f"https://chatgpt.com{path}")
-        headers["Authorization"] = f"Bearer {at}"
-        headers["Content-Type"] = "application/json"
-        return headers
+        def _headers(path: str) -> dict:
+            headers = flow._common_headers(f"https://chatgpt.com{path}")
+            headers["Authorization"] = f"Bearer {at}"
+            headers["Content-Type"] = "application/json"
+            return headers
 
-    logger.info("[2fa] %s 检查当前绑定状态...", normalized)
-    info_resp = flow.session.get(
-        f"{base}/mfa_info", headers=_headers("/backend-api/accounts/mfa_info"), timeout=30
-    )
-    if info_resp.status_code == 200:
-        info = info_resp.json() or {}
-        if info.get("mfa_enabled"):
-            return {"ok": False, "reason": "already_bound", "email": normalized}
-
-    logger.info("[2fa] %s enroll TOTP（secret 只出现一次）...", normalized)
-    enroll = flow.session.post(
-        f"{base}/mfa/enroll",
-        headers=_headers("/backend-api/accounts/mfa/enroll"),
-        json={"factor_type": "totp"},
-        timeout=30,
-    )
-    if enroll.status_code != 200:
-        logger.warning("[2fa] enroll %s: %s", enroll.status_code, (enroll.text or "")[:200])
-        return {"ok": False, "reason": "enroll_failed", "email": normalized}
-    payload = enroll.json() or {}
-    secret = str(payload.get("secret") or "").strip()
-    session_id = str(payload.get("session_id") or "").strip()
-    factor_id = str((payload.get("factor") or {}).get("id") or "").strip()
-    if not secret or not session_id:
-        logger.warning("[2fa] enroll 响应缺 secret/session_id: %s", json.dumps(payload)[:200])
-        return {"ok": False, "reason": "enroll_failed", "email": normalized}
-
-    # ★先生效后落库的顺序不能反：激活成功后 secret 就再也取不回来了。
-    db.save_totp_early(normalized, secret, factor_id)
-    logger.info("[2fa] %s secret 已先落库，开始激活", normalized)
-
-    code = totp_now(secret)
-    activate = flow.session.post(
-        f"{base}/mfa/user/activate_enrollment",
-        headers=_headers("/backend-api/accounts/mfa/user/activate_enrollment"),
-        json={"code": code, "factor_type": "totp", "session_id": session_id},
-        timeout=30,
-    )
-    if activate.status_code != 200:
-        logger.warning(
-            "[2fa] activate %s: %s", activate.status_code, (activate.text or "")[:200]
-        )
-        return {
-            "ok": False,
-            "reason": "activate_failed",
-            "email": normalized,
-            "totp_secret": secret,
-            "factor_id": factor_id,
-        }
-
-    for delay in MFA_INFO_RETRY_DELAYS:
-        if delay:
-            time.sleep(delay)
-        verify = flow.session.get(
+        logger.info("[2fa] %s 检查当前绑定状态...", normalized)
+        info_resp = flow.session.get(
             f"{base}/mfa_info", headers=_headers("/backend-api/accounts/mfa_info"), timeout=30
         )
-        if verify.status_code == 200 and (verify.json() or {}).get("mfa_enabled"):
-            logger.info("[2fa] %s ✅ 补绑成功，secret 已落库", normalized)
+        if info_resp.status_code == 200:
+            info = info_resp.json() or {}
+            if info.get("mfa_enabled"):
+                return {"ok": False, "reason": "already_bound", "email": normalized}
+
+        logger.info("[2fa] %s enroll TOTP（secret 只出现一次）...", normalized)
+        enroll = flow.session.post(
+            f"{base}/mfa/enroll",
+            headers=_headers("/backend-api/accounts/mfa/enroll"),
+            json={"factor_type": "totp"},
+            timeout=30,
+        )
+        if enroll.status_code != 200:
+            logger.warning("[2fa] enroll %s: %s", enroll.status_code, (enroll.text or "")[:200])
+            return {"ok": False, "reason": "enroll_failed", "email": normalized}
+        payload = enroll.json() or {}
+        secret = str(payload.get("secret") or "").strip()
+        session_id = str(payload.get("session_id") or "").strip()
+        factor_id = str((payload.get("factor") or {}).get("id") or "").strip()
+        if not secret or not session_id:
+            logger.warning("[2fa] enroll 响应缺 secret/session_id: %s", json.dumps(payload)[:200])
+            return {"ok": False, "reason": "enroll_failed", "email": normalized}
+
+        # ★先生效后落库的顺序不能反：激活成功后 secret 就再也取不回来了。
+        db.save_totp_early(normalized, secret, factor_id)
+        logger.info("[2fa] %s secret 已先落库，开始激活", normalized)
+
+        code = totp_now(secret)
+        activate = flow.session.post(
+            f"{base}/mfa/user/activate_enrollment",
+            headers=_headers("/backend-api/accounts/mfa/user/activate_enrollment"),
+            json={"code": code, "factor_type": "totp", "session_id": session_id},
+            timeout=30,
+        )
+        if activate.status_code != 200:
+            logger.warning(
+                "[2fa] activate %s: %s", activate.status_code, (activate.text or "")[:200]
+            )
             return {
-                "ok": True,
+                "ok": False,
+                "reason": "activate_failed",
                 "email": normalized,
                 "totp_secret": secret,
                 "factor_id": factor_id,
             }
-    logger.warning("[2fa] %s 激活已 200，但 mfa_info 复核未显示启用", normalized)
-    return {
-        "ok": True,
-        "email": normalized,
-        "totp_secret": secret,
-        "factor_id": factor_id,
-        "warning": "mfa_info_not_updated",
-    }
+
+        for delay in MFA_INFO_RETRY_DELAYS:
+            if delay:
+                time.sleep(delay)
+            verify = flow.session.get(
+                f"{base}/mfa_info", headers=_headers("/backend-api/accounts/mfa_info"), timeout=30
+            )
+            if verify.status_code == 200 and (verify.json() or {}).get("mfa_enabled"):
+                logger.info("[2fa] %s ✅ 补绑成功，secret 已落库", normalized)
+                return {
+                    "ok": True,
+                    "email": normalized,
+                    "totp_secret": secret,
+                    "factor_id": factor_id,
+                }
+        logger.warning("[2fa] %s 激活已 200，但 mfa_info 复核未显示启用", normalized)
+        return {
+            "ok": True,
+            "email": normalized,
+            "totp_secret": secret,
+            "factor_id": factor_id,
+            "warning": "mfa_info_not_updated",
+        }
+    finally:
+        _close_flow(flow)

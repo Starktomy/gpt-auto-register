@@ -551,6 +551,12 @@ def detect_exit_country(proxy: str = "", timeout_seconds: float = 8.0) -> str:
             except Exception:
                 pass
 
+    # 回收过期项：这是个按代理名 key 的常驻缓存，长期跑 + 大量短效粘性代理
+    # 时不回收会无界增长（每项只是时间戳+国家码，但架不住键多）。
+    if len(_exit_country_cache) > 256:
+        for cache_key, entry in list(_exit_country_cache.items()):
+            if now - entry[0] >= _EXIT_COUNTRY_TTL:
+                _exit_country_cache.pop(cache_key, None)
     _exit_country_cache[key] = (now, country)
     return country
 

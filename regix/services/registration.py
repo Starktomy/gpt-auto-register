@@ -28,8 +28,24 @@ from regix.providers.sms.provider import PhoneCallbackController  # noqa: E402
 from ..storage import facade as db  # noqa: E402
 
 # run_id -> queue of log strings; sentinel = None 表示流结束
+# 队列有上限：auto_loop 跑号时如果没有浏览器在订阅（常态），没人消费这些行，
+# 无界队列会把整轮批量注册的日志全挂在内存里。超限时丢最旧的——文件日志仍完整。
 _run_queues: dict[str, queue.Queue] = {}
+_run_queue_maxsize = 4000
 _lock = threading.Lock()
+
+
+def _put_queue(q: "queue.Queue", item) -> None:
+    """入队；满了丢最旧的腾位置（宁可日志流缺头，不能把内存吃穿）。"""
+    while True:
+        try:
+            q.put_nowait(item)
+            return
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                return
 
 # 当前线程正在跑哪个 run。
 # ⚠️ 为什么需要这个：QueueLogHandler 是挂在 **root logger** 上的，而 root logger
@@ -81,7 +97,7 @@ class QueueLogHandler(logging.Handler):
             self._fh.flush()
             q = _run_queues.get(self.run_id)
             if q is not None:
-                q.put(msg)
+                _put_queue(q, msg)
         except Exception:
             pass
 
@@ -101,7 +117,7 @@ def _emit_status(run_id: str, kind: str, payload: dict | str = ""):
         return
     body = payload if isinstance(payload, dict) else {"message": str(payload)}
     body["kind"] = kind
-    q.put("__EVENT__:" + _json.dumps(body, ensure_ascii=False))
+    _put_queue(q, "__EVENT__:" + _json.dumps(body, ensure_ascii=False))
 
 
 # 网络/环境层错误特征：命中任一就把号放回 available（号本身没问题，是环境炸了）
@@ -537,9 +553,6 @@ def _do_register(
         #    所以那种情况要在这里补记一次（代理不在池里时 proxy_used 也不会命中，
         #    只是个记账，不会出错）。
 
-        # ─ 注册后自动查询套餐和 Plus 试用资格（失败不影响账号） ─
-        plan_info = _check_plan_after_registration(run_id, d)
-
         # Remail：把这笔订单关联到注册成功的账号，
         # 这样「邮箱服务」页能看出哪一单对应哪个号。
         order_no = str(getattr(mail, "_order_no", "") or "").strip()
@@ -555,9 +568,9 @@ def _do_register(
         if is_pooled:
             db.mark_done(email)
 
-        # ─ 可选：导出到 CPA / SUB2API 面板（仅勾选启用时才执行） ─
-        _try_export_to_panels(run_id, d)
-
+        # ─ 先发 done：账号此刻已经注册完、凭证已落库，前端应该立刻看到结果。
+        #    套餐查询（1~2s 的 GET）和面板导出（失败重试最长 10s+）放在 done 之后，
+        #    不再挡住结果事件；它们的结果走各自的 phase 事件（plan_checked / export_done）。
         result_summary = {
             "email": d.get("email"),
             # 密码走明文推给前端：token 只给长度是因为太长且必须点按钮复制，
@@ -571,9 +584,6 @@ def _do_register(
             # 2FA secret 一次性下发、服务端取不回，明文推前端让用户当场导入验证器
             # （理由同密码；本机自用工具，SSE 只发本地浏览器）。未绑则为空串。
             "totp_secret": d.get("totp_secret") or "",
-            "plan": plan_info.get("current_plan_type") or "",
-            "plan_label": plan_info.get("plan_label") or "",
-            "plus_check": plan_info,
             "partial": partial,
         }
         _emit_status(run_id, "done", result_summary)
@@ -585,6 +595,13 @@ def _do_register(
             f"rt={result_summary['refresh_token_len']}"
         )
         db.finish_run(run_id, "done")
+
+        # ─ done 之后的收尾（都失败安全，不影响已入账的号）──
+        # 套餐查询结果写库 + plan_checked 事件；SSE 的 end 信号在 finally 里，
+        # 所以前端仍会在这两步完成后才收 end、才刷新列表 —— plus_check 不丢。
+        _check_plan_after_registration(run_id, d)
+        # 面板导出（CPA / SUB2API）
+        _try_export_to_panels(run_id, d)
 
     except Exception as e:
         err = str(e)
@@ -658,9 +675,14 @@ def _do_register(
             handler.close()
         except Exception:
             pass
-        q = _run_queues.get(run_id)
+        # 结束信号 + 从注册表摘除。没人订阅的 run（auto-loop 无浏览器时的常态）
+        # 如果不在这里摘掉，entry 会在 _run_queues 里挂到进程退出为止。
+        # 已持有队列对象的 SSE 消费者不受影响：sentinel 之后它们照常读完退出，
+        # 消费者侧的 remove_run_queue 是幂等 pop。
+        with _lock:
+            q = _run_queues.pop(run_id, None)
         if q is not None:
-            q.put(None)  # sentinel: 流结束
+            _put_queue(q, None)  # sentinel: 流结束
         # 线程标记清掉。理论上线程跑完就回收了，但 threading.local 是绑在
         # 线程对象上的，万一以后换成线程池复用线程，残留的 run_id 会让下一个
         # 任务的日志全被投递到上一个 run 的（已关闭的）文件里去。
@@ -857,7 +879,7 @@ def start_registration(account: dict, options: dict) -> str:
     log_file = LOG_DIR / f"{run_id}.log"
     db.create_run(run_id, account["email"], str(log_file))
 
-    q: queue.Queue = queue.Queue()
+    q: queue.Queue = queue.Queue(maxsize=_run_queue_maxsize)
     with _lock:
         _run_queues[run_id] = q
 

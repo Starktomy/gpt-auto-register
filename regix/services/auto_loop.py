@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import random
 import threading
 import time
 from typing import Optional
@@ -484,25 +485,33 @@ class AutoLoopController:
                 "category": category,
             })
 
-            # 冷却（每个 worker 自己的节奏）
+            # 冷却（每个 worker 自己的节奏）。
+            # ⚠️ 必须随机化：固定间隔是服务端能直接观察的批量特征
+            #    （PERFORMANCE.md 候选 4）。默认 3s → 每次在 2.5~4.5s 之间抖动；
+            #    用户显式填 0 = 关闭冷却，尊重原值不抖。
             cool_down = float(self._options.get("cool_down_seconds") or 3)
             if cool_down > 0:
-                for _ in range(int(cool_down * 10)):
+                wait_for = random.uniform(
+                    max(0.1, cool_down - 0.5), cool_down + 1.5
+                )
+                deadline = time.monotonic() + wait_for
+                while time.monotonic() < deadline:
                     if self._stop_event.is_set() or self._pause_event.is_set():
                         break
                     time.sleep(0.1)
 
     def _wait_run_finish(self, run_id: str, timeout: int = 1800) -> tuple[bool, str]:
-        """轮询 runs 表，等 run 跑完。"""
+        """轮询 runs 表，等 run 跑完。
+
+        走 facade 的 get_run（内部连接即开即关）；这里每秒轮询一次，
+        旧实现每轮裸开一个 sqlite 连接且从不关闭 —— 一次 30 分钟超时等待
+        就是 1800 个泄漏的连接。
+        """
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self._stop_event.is_set():
                 return False, ""
-            con = db._conn()
-            cur = con.execute(
-                "SELECT status, error_category FROM runs WHERE run_id=?", (run_id,)
-            )
-            row = cur.fetchone()
+            row = db.get_run(run_id)
             if row:
                 st = row["status"]
                 if st == "done":

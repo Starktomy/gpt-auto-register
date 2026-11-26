@@ -209,7 +209,18 @@ def cmd_register(args: argparse.Namespace) -> int:
 
     q = registrar.get_run_queue(run_id)
     if q is None:
-        raise RuntimeError("注册任务已结束，无法读取实时日志")
+        # run 在我们取队列之前就结束了（worker 完成时会把队列摘掉）。
+        # 直接回读 runs 表兜底，别让一次瞬时失败变成"日志读不到"。
+        row = db.get_run(run_id) or {}
+        payload = {
+            "kind": "done" if row.get("status") == "done" else "error",
+            "run_id": run_id,
+            "email": account["email"],
+            "message": row.get("error") or "注册任务已结束（未捕获实时日志）",
+            "error_category": row.get("error_category") or "",
+        }
+        _print_json(payload, show_secrets=args.show_secrets)
+        return 0 if row.get("status") == "done" else 1
 
     result: dict = {}
     failed: dict = {}

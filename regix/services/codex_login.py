@@ -187,10 +187,20 @@ def mint_codex_refresh_token(
     flow, result, _row = login_and_exchange(
         email, proxy=proxy, otp_timeout=otp_timeout, save=save
     )
-    return {
-        "ok": True,
-        "email": str(result.get("email") or email or "").strip().lower(),
-        "has_refresh_token": True,
-        "refresh_token_len": len(str(result.get("refresh_token") or "")),
-        "access_token_len": len(str(result.get("access_token") or "")),
-    }
+    try:
+        return {
+            "ok": True,
+            "email": str(result.get("email") or email or "").strip().lower(),
+            "has_refresh_token": True,
+            "refresh_token_len": len(str(result.get("refresh_token") or "")),
+            "access_token_len": len(str(result.get("access_token") or "")),
+        }
+    finally:
+        # 重登链路只为拿 token，用完立刻放掉底层连接。
+        try:
+            session = getattr(flow, "session", None)
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
