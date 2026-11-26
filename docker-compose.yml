@@ -17,6 +17,9 @@ services:
       # DB 和日志的位置（对应上面的挂载）
       WEBUI_DB_PATH: /app/data/webui.db
       WEBUI_LOG_DIR: /app/data/logs
+      # 容器内时区（影响日志/邮件时间戳显示）。
+      # ⚠️ 必须放在 environment: 下面 —— service 顶层的 TZ: 键 compose 会直接忽略。
+      TZ: Asia/Shanghai
 
     # ⚠️ 代理必看：
     #    容器里的 127.0.0.1 指的是**容器自己**，不是宿主机。
@@ -28,7 +31,7 @@ services:
       - "host.docker.internal:host-gateway"
 
     # 容器内时区（影响日志/邮件时间戳显示）
-    TZ: Asia/Shanghai
+    # ⚠️ 见 docker-compose.yml：TZ 走 environment，compose service 顶层的 TZ 键会被忽略。
 
     # ─────────────────────────────────────────────────────────────────────
     # 代理池里能用的地址：

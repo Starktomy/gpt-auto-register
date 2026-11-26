@@ -74,13 +74,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # 运行时只留真正需要的：
 #   - ca-certificates / curl：curl_cffi 走 HTTPS 要用
-#   - git：主人的部署方式 —— 同步到 GitHub 后在服务器上拉代码 / 更新
 #   - libstdc++6：node 二进制的动态依赖（node 官方 tarball 不自带）
 #   - tzdata：时区
+# git 刻意不装：镜像只 COPY 打包好的 regix/，容器内没有任何 git 工作区；
+# 代码更新走宿主机 git pull + 重新 build，容器里的 git 只会白白加大攻击面。
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        git \
         libstdc++6 \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
