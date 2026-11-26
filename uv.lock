@@ -427,6 +427,23 @@ wheels = [
 ]
 
 [[package]]
+name = "mailkit"
+version = "0.2.1"
+source = { directory = "../mailkit" }
+dependencies = [
+    { name = "curl-cffi" },
+    { name = "proxykit" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "curl-cffi", specifier = ">=0.7" },
+    { name = "proxykit", specifier = ">=0.2.0" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+]
+provides-extras = ["test"]
+
+[[package]]
 name = "opentelemetry-api"
 version = "1.45.1"
 source = { registry = "https://pypi.org/simple" }
@@ -455,6 +472,22 @@ sdist = { url = "https://files.pythonhosted.org/packages/bf/db/7fc19e6f2dc92a966
 wheels = [
     { url = "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl", hash = "sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec", size = 27082, upload-time = "2026-10-15T09:50:56.808Z" },
 ]
+
+[[package]]
+name = "proxykit"
+version = "0.2.0"
+source = { directory = "../proxykit" }
+dependencies = [
+    { name = "curl-cffi" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "curl-cffi", specifier = ">=0.7" },
+    { name = "httpx", marker = "extra == 'risk'", specifier = ">=0.27" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+]
+provides-extras = ["risk", "test"]
 
 [[package]]
 name = "pycparser"
@@ -644,6 +677,8 @@ source = { editable = "." }
 dependencies = [
     { name = "curl-cffi" },
     { name = "fastapi" },
+    { name = "mailkit" },
+    { name = "proxykit" },
     { name = "pydantic" },
     { name = "requests" },
     { name = "uvicorn", extra = ["standard"] },
@@ -659,6 +694,8 @@ dev = [
 requires-dist = [
     { name = "curl-cffi", specifier = ">=0.7.0" },
     { name = "fastapi", specifier = ">=0.110.0" },
+    { name = "mailkit", directory = "../mailkit" },
+    { name = "proxykit", directory = "../proxykit" },
     { name = "pydantic", specifier = ">=2.5.0" },
     { name = "requests", specifier = ">=2.31.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.27.0" },

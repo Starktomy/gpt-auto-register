@@ -4,6 +4,10 @@
 curl-cffi>=0.7.0
 requests>=2.31.0
 
+# 从旁边的项目目录一起安装，避免从公共索引解析同名包（见 README）。
+mailkit>=0.2.1,<0.3
+proxykit>=0.2,<0.3
+
 # WebUI (optional; the regix CLI does not require it)
 fastapi>=0.110.0
 uvicorn[standard]>=0.27.0

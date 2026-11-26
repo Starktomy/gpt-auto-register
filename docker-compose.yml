@@ -4,6 +4,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      additional_contexts:
+        mailkit_src: ${MAILKIT_SOURCE:-../mailkit}
+        proxykit_src: ${PROXYKIT_SOURCE:-../proxykit}
     image: regix:local
     container_name: regix
     restart: unless-stopped

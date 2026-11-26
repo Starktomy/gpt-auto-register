@@ -30,7 +30,7 @@
 #   浅层校验，OTP 邮件会被**静默丢弃**（表现为注册跑到最后一步收不到码）。
 #   必须真在 JS VM 里跑一遍 OpenAI 的 sdk.js → 需要 `node <script>`。
 #
-# 构建：docker build -t regix:local .
+# 构建：docker compose build
 # 运行：docker compose up -d
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -59,7 +59,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt \
+COPY --from=mailkit_src /pyproject.toml /README.md /kits/mailkit/
+COPY --from=mailkit_src /mailkit/ /kits/mailkit/mailkit/
+COPY --from=proxykit_src /pyproject.toml /README.md /kits/proxykit/
+COPY --from=proxykit_src /proxykit/ /kits/proxykit/proxykit/
+RUN pip install --no-cache-dir /kits/mailkit /kits/proxykit -r requirements.txt \
     && find /usr/local/lib/python3.13/site-packages -name "*.a" -delete \
     && find /usr/local/lib/python3.13/site-packages -name "__pycache__" -type d -prune -exec rm -rf {} +
 
