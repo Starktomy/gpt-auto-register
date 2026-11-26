@@ -7,7 +7,7 @@ import os
 import random
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -96,15 +96,6 @@ class ClientMixin:
                 cookie_pairs.append((name, value))
 
         return "; ".join(f"{name}={value}" for name, value in cookie_pairs if name and value)
-        if self._trace_dump_enabled:
-            try:
-                os.makedirs("outputs", exist_ok=True)
-                ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                self._trace_dump_path = os.path.join("outputs", f"auth_trace_{ts}_{os.getpid()}.jsonl")
-                logger.info(f"HTTP 明文抓包已启用: {self._trace_dump_path}")
-            except Exception as e:
-                logger.warning(f"初始化 HTTP 抓包文件失败: {e}")
-                self._trace_dump_enabled = False
 
     def _trace_http(self, step: str, resp, extra_request: dict | None = None):
         """可选 HTTP 细粒度追踪（用于协议调试）"""
@@ -205,7 +196,7 @@ class ClientMixin:
                 try:
                     include_req_cookie = self._env_flag("AUTH_TRACE_INCLUDE_REQ_COOKIE", "0")
                     record = {
-                        "ts": datetime.utcnow().isoformat() + "Z",
+                        "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                         "step": step,
                         "request": {
                             "method": method,
@@ -294,6 +285,22 @@ class ClientMixin:
         - 可能包含 session_id / client_auth_session 的额外状态
         - 若出现 verifier/refresh 相关字段，自动注入当前流程
         """
+        # 所有 token 交换链路都关着时这个 dump 纯属浪费：它唯一的用途是给
+        # oauth_token_exchange 捕获 code_verifier（实测该路径此时固定 404，
+        # 见 docs/PERFORMANCE.md 候选 2）。registrar 默认路径（不取 RT）正是
+        # 这个组合；Codex 交换开启的 run 不受影响 —— 那条链自己生成 PKCE。
+        if (
+            self._env_flag("SKIP_OAUTH_TOKEN_EXCHANGE", "0")
+            and not self._env_flag("OAUTH_CODEX_RT_EXCHANGE", "1")
+            and not self._env_flag("OAUTH_CODEX_RT_BEFORE_CALLBACK", "1")
+            and not self._env_flag("OAUTH_SECONDARY_AUTHORIZE_EXCHANGE", "0")
+            and not self._env_flag("OAUTH_TOKEN_EXCHANGE_FROM_CALLBACK", "0")
+        ):
+            logger.debug(
+                "client_auth_session_dump(%s) skipped: all token exchanges disabled",
+                stage or "default",
+            )
+            return {}
         headers = self._common_headers("https://auth.openai.com/email-verification")
         headers["Accept"] = "application/json"
         try:

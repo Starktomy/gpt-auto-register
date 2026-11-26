@@ -105,6 +105,19 @@ class AuthFlow(
             "1", "true", "yes", "on"
         )
         self._trace_dump_path = ""
+        if self._trace_dump_enabled:
+            try:
+                from datetime import datetime, timezone
+
+                os.makedirs("outputs", exist_ok=True)
+                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                self._trace_dump_path = os.path.join(
+                    "outputs", f"auth_trace_{ts}_{os.getpid()}.jsonl"
+                )
+                logger.info(f"HTTP 明文抓包已启用: {self._trace_dump_path}")
+            except Exception as e:
+                logger.warning(f"初始化 HTTP 抓包文件失败: {e}")
+                self._trace_dump_enabled = False
         logger.info(
             f"指纹: type={self._fingerprint['browser_type']} "
             f"impersonate={self._fingerprint['impersonate']} "
