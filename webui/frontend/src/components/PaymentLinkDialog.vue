@@ -33,6 +33,7 @@ const mode = ref('link')
 const profiles = ref([])
 const exitCountry = ref('')
 const proxyProviders = ref([])
+const countries = ref([])
 const plan = ref('plus')
 const profileId = ref('paypal_de')
 const seats = ref(2)
@@ -56,6 +57,10 @@ const paying = ref(false)
 const cardResult = ref(null)
 const checkingStatus = ref(false)
 const autoProxy = ref(true)
+// 结账国家（billing_details.country）：卡模式用上游 94 国矩阵，不限于精选预设
+const checkoutCountry = ref('US')
+// 拒卡后同会话换卡重试：填上一次返回的 checkout_id
+const retryCheckoutId = ref('')
 
 const LINKS = [
   { key: 'openai', label: 'OpenAI 长链', hint: 'pay.openai.com · 独立浏览器可开' },
@@ -83,6 +88,13 @@ const cardStatusMeta = computed(() => {
   return { type: 'info', label: status || '处理中' }
 })
 
+// 结账国家行：矩阵里的国家码 + 币种 + 每席月价
+const checkoutCountryRow = computed(
+  () => countries.value.find((c) => c.country === checkoutCountry.value) || null,
+)
+const checkoutCurrency = computed(
+  () => checkoutCountryRow.value?.currency || 'USD',
+)
 // proxykit 供应商是否配置（决定自动匹配能不能生成代理）
 const hasProxyProvider = computed(() =>
   (proxyProviders.value || []).some((p) => p.configured),
@@ -113,6 +125,7 @@ watch(
       name: '', email: '', line1: '', line2: '', city: '', state: '', postal_code: '',
       country: '',
     }
+    retryCheckoutId.value = ''
     loadProfiles()
     loadAccount()
   },
@@ -125,10 +138,14 @@ watch(mode, (m) => {
 
 async function loadProfiles() {
   try {
-    const { items, exit_country, proxy_providers } = await listPaymentProfiles()
+    const { items, exit_country, proxy_providers, countries: countryRows } = await listPaymentProfiles()
     profiles.value = items || []
     exitCountry.value = exit_country || ''
     proxyProviders.value = proxy_providers || []
+    countries.value = countryRows || []
+    // 卡模式默认出口国家（不在矩阵里就回落 US）
+    const inMatrix = (countries.value || []).some((c) => c.country === exit_country)
+    checkoutCountry.value = inMatrix ? exit_country : 'US'
     // 默认选出口 IP 所在国家 —— 选别的国家 OpenAI 会直接拒。
     const match = profiles.value.find((p) => p.country === exitCountry.value)
     if (match) profileId.value = match.id
@@ -245,14 +262,20 @@ async function pay() {
         country: billing.value.country || '',
       },
       plan: plan.value,
-      country: currentProfile.value?.country || 'US',
-      currency: currentProfile.value?.currency || 'USD',
+      // 卡直付的结账国家走上游 94 国矩阵（币种跟随），不限于精选预设
+      country: mode.value === 'card'
+        ? checkoutCountry.value
+        : (currentProfile.value?.country || 'US'),
+      currency: mode.value === 'card'
+        ? checkoutCurrency.value
+        : (currentProfile.value?.currency || 'USD'),
       workspace_name: plan.value === 'team' ? (workspaceName.value || 'MyTeam') : 'MyTeam',
       interval: interval.value,
       seats: seats.value,
       promo_code: promoCode.value,
       promo_campaign_id: promoCampaign.value,
       auto_proxy: autoProxy.value,
+      checkout_id: retryCheckoutId.value.trim(),
     })
     cardResult.value = data
     if (data.status === 'succeeded') ElMessage.success('支付成功')
@@ -324,7 +347,11 @@ function openUrl(url) {
       </el-form-item>
 
       <el-form-item label="支付区域">
-        <el-select v-model="profileId" style="width: 100%" placeholder="选择国家/币种">
+        <!-- 链接模式：精选预设（PayPal 等可用支付方式跟着走） -->
+        <el-select
+          v-if="mode === 'link'" v-model="profileId"
+          style="width: 100%" placeholder="选择国家/币种"
+        >
           <el-option
             v-for="p in profiles" :key="p.id" :value="p.id"
             :label="`${p.label} · ${p.country}/${p.currency}`"
@@ -335,8 +362,24 @@ function openUrl(url) {
             </div>
           </el-option>
         </el-select>
+        <!-- 卡直付：上游 94 国矩阵，币种跟随国家 -->
+        <el-select
+          v-else v-model="checkoutCountry" filterable
+          style="width: 100%" placeholder="选择结账国家"
+        >
+          <el-option
+            v-for="c in countries" :key="c.country" :value="c.country"
+            :label="`${c.country} · ${c.currency}${c.unit_amount ? ` · $${(c.unit_amount / 100).toFixed(2)}/席月` : ''}`"
+          />
+        </el-select>
         <div class="hint" style="margin-top: 4px">
-          country/currency 决定支付页的币种、界面语言和可用支付方式；试用资格只看请求出口 IP。
+          <template v-if="mode === 'link'">
+            country/currency 决定支付页的币种、界面语言和可用支付方式；试用资格只看请求出口 IP。
+          </template>
+          <template v-else>
+            上游接受的 94 个结账国家（2026-12 实测矩阵）；币种跟随国家，
+            大量亚非拉国家按 USD 计价。卡账单国家（AVS）在下面单独填。
+          </template>
         </div>
       </el-form-item>
 
@@ -389,6 +432,17 @@ function openUrl(url) {
               ⚠️ 未配置任何 proxykit 供应商 —— 账号代理出口不符时将无法自动换国家，
               请在 ~/.config/proxykit/config.json 配置凭据
             </template>
+          </div>
+        </el-form-item>
+
+        <el-form-item label="同会话重试">
+          <el-input
+            v-model="retryCheckoutId" placeholder="留空 = 新建会话"
+            style="width: 300px" autocomplete="off"
+          />
+          <div class="hint" style="margin-top: 4px">
+            拒卡后想换卡再试同一个订单时，填上一次返回的 checkout_id ——
+            跳过建单直接支付（站点「重新选择支付方式」的直连等价物）。
           </div>
         </el-form-item>
 
@@ -513,7 +567,25 @@ function openUrl(url) {
             {{ proxySourceLabel }} · {{ cardResult.proxy.masked }}
             <span v-if="cardResult.proxy.sticky"> · sticky {{ cardResult.proxy.ttl || '' }}m</span>
           </div>
-          <div v-if="cardResult.status === 'requires_action'" style="margin-top: 10px">
+          <div v-if="cardResult.status === 'succeeded'" style="margin-top: 10px">
+            <div v-if="cardResult.activation_url" class="hint">
+              ⚠️ 已扣款 —— 还需打开一次 ChatGPT 激活订阅/工作区，不打开可能不生效：
+            </div>
+            <div v-if="cardResult.activation_url" class="pay-link-url mono" style="margin-top: 4px">
+              {{ cardResult.activation_url }}
+            </div>
+            <div style="margin-top: 8px; display: flex; gap: 8px">
+              <el-button
+                v-if="cardResult.activation_url" size="small" type="primary"
+                @click="openUrl(cardResult.activation_url)"
+              >打开 ChatGPT 完成激活</el-button>
+              <el-button
+                v-if="cardResult.checkout_id" size="small"
+                @click="copyText(cardResult.checkout_id)"
+              >复制 checkout_id（换卡重试用）</el-button>
+            </div>
+          </div>
+          <div v-else-if="cardResult.status === 'requires_action'" style="margin-top: 10px">
             <div class="hint">
               银行要求 3DS 验证（这是正常风控，无法绕过）。点开下方链接在浏览器完成验证，
               完成后回来点「刷新状态」。

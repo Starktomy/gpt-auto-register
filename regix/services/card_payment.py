@@ -37,6 +37,7 @@ from uuid import uuid4
 
 from regix.http.client import create_http_session
 from regix.services.payment import (
+    DEFAULT_STRIPE_PK,
     PLAN_PLUS,
     PLAN_TEAM,
     _classify_checkout_error,
@@ -124,6 +125,11 @@ def deep_find(value: Any, keys: set[str]) -> Any:
             if found not in (None, ""):
                 return found
     return None
+
+
+def _session_expired(state: dict[str, Any]) -> bool:
+    """OpenAI 复用账号名下旧的未支付 checkout 时，detail/confirm 只报 expired。"""
+    return str(deep_find(state, {"status", "checkout_status"}) or "").strip().lower() == "expired"
 
 
 def validate_card_payload(card: dict, billing: dict) -> None:
@@ -278,19 +284,23 @@ def payment_user_agent(build: str) -> str:
 def fetch_elements_session(
     *,
     pk: str,
-    amount: int,
+    amount: int | None,
     currency: str,
     client_session_id: str,
     session: Any,
+    mode: str = "subscription",
     timezone_name: str = "America/New_York",
     timeout: float = 20.0,
 ) -> dict[str, Any]:
-    """GET /v1/elements/sessions —— ctoken 的 attribution 需要它的 session/config id。"""
+    """GET /v1/elements/sessions —— ctoken 的 attribution 需要它的 session/config id。
+
+    ``amount == 0``（首月免费等 0 元单）时走 **setup** 模式：不带 amount、
+    不带 setup_future_usage，后续 confirm 出来的是 SetupIntent
+    （2026-12-01 站内支付实测口径）。
+    """
     params = {
-        "deferred_intent[mode]": "subscription",
-        "deferred_intent[amount]": str(amount),
+        "deferred_intent[mode]": mode,
         "deferred_intent[currency]": currency.lower(),
-        "deferred_intent[setup_future_usage]": "off_session",
         "deferred_intent[payment_method_types][0]": "card",
         "currency": currency.lower(),
         "key": pk,
@@ -301,6 +311,9 @@ def fetch_elements_session(
         "browser_timezone": timezone_name,
         "type": "deferred_intent",
     }
+    if amount is not None and amount > 0:
+        params["deferred_intent[amount]"] = str(amount)
+        params["deferred_intent[setup_future_usage]"] = "off_session"
     response = session.get(
         f"{STRIPE_API}/elements/sessions", params=params,
         headers=STRIPE_HEADERS, timeout=timeout,
@@ -348,11 +361,15 @@ def create_confirmation_token(
     build: str,
     time_on_page: int,
     session: Any,
+    setup_future_usage: str | None = "off_session",
+    intent_mode: str = "subscription",
     timeout: float = 40.0,
 ) -> tuple[str, dict[str, str]]:
     """POST /v1/confirmation_tokens，返回 (ctoken, 卡预览 brand/last4 掩码)。
 
     卡号只进这一条请求；返回给调用方的只有 ctoken 和掩码预览。
+    0 元单（首月免费）：``setup_future_usage=None`` + ``intent_mode="setup"``
+    —— 站内支付实测不带 setup_future_usage，client_context 也标 setup。
     """
     data: dict[str, Any] = {
         "payment_method_data[billing_details][name]": billing["name"],
@@ -378,11 +395,12 @@ def create_confirmation_token(
         "payment_method_data[sid]": device_ids["sid"],
         "return_url": return_url,
         "key": pk,
-        "setup_future_usage": "off_session",
     }
+    if setup_future_usage:
+        data["setup_future_usage"] = setup_future_usage
     if currency:
         data["client_context[currency]"] = currency.lower()
-        data["client_context[mode]"] = "subscription"
+        data["client_context[mode]"] = intent_mode
         data["client_context[payment_method_types][0]"] = "card"
     attribution = _attribution_fields(
         client_session_id=client_session_id,
@@ -707,13 +725,28 @@ def pay_with_card(
     timeout_seconds: float = 30.0,
     session_factory: Callable[[], Any] | None = None,
     log: Callable[[str], None] | None = None,
+    _expired_retries: int = 2,
+    checkout_id: str = "",
+    processor_entity: str = "",
 ) -> dict[str, Any]:
     """对一个 custom checkout 走完全部支付，返回状态与 3DS 链接（如有）。
 
     流程：create（Team 先 2 席）→ 轮询 ``business_minimum_seats`` → 降 1 席
     （seats>=2 时直接建目标席数，不降席）→ Stripe elements/ctoken →
     ChatGPT confirm（Sentinel，401/403 重铸一次）→ Stripe PI confirm →
-    可选轮询 checkout 终态。3DS 的 ``next_action_url`` 原样返回给前端。
+    可选轮询 checkout 终态。3DS 的 ``next_action_url`` 原样返回给前端；
+    confirm 响应里的 ``confirm_return_url``（chatgpt.com 激活页）作为
+    ``activation_url`` 一并返回 —— 扣款成功后要去打开一次订阅才生效。
+
+    ``checkout_id`` 传入时跳过 create/降席，直接对**已有 internal 会话**
+    支付：拒卡后同会话换卡重试就是这条路径（站点 change-payment 的
+    直连等价物），省一整轮 create。
+
+    OpenAI 会复用账号名下**未支付**的旧 checkout（create 拿回同一个 id，
+    甚至过期的会话也照发）：detail 或 confirm 报 ``expired`` 时绝不在其上
+    支付 —— 直接关闭、整链重建新会话（``_expired_retries`` 次），额度用尽
+    才报 ``checkout_session_expired``。显式 ``checkout_id`` 模式下过期
+    直接报错、不自动重建（调用方要的就是那个会话）。
     """
     log = log or (lambda m: logger.info(m))
     validate_card_payload(card, billing)
@@ -747,6 +780,136 @@ def pay_with_card(
             token, cookie_header=cookie_header, device_id=device_id,
         )
 
+        # 显式 checkout_id = 对已有 internal 会话直付（拒卡换卡重试的路径）。
+        direct_checkout_id = str(checkout_id or "").strip()
+
+        def _on_expired(where: str) -> dict[str, Any]:
+            """过期会话绝不支付：还有额度就整链重建，否则明确报错。
+
+            递归重跑 pay_with_card（新 session、新 create、新 ctoken）；
+            现有 session 由外层 finally 在 return 时正常关闭。
+            显式 checkout_id 模式不重建 —— 调用方指定的就是那个会话。
+            """
+            if direct_checkout_id:
+                raise CardPaymentError(
+                    "checkout_session_expired",
+                    detail=f"目标会话已过期（{where}）；重新发起会生成新会话",
+                )
+            if _expired_retries > 0:
+                log(f"[card-pay] 会话已过期（{where}）—— 不在 OpenAI 复用的旧 checkout 上支付，重建新会话")
+                return pay_with_card(
+                    access_token,
+                    card=card, billing=billing,
+                    cookie_header=cookie_header, device_id=device_id,
+                    proxy=proxy, plan=plan, country=country, currency=currency,
+                    workspace_name=workspace_name, interval=interval, seats=seats,
+                    promo_code=promo_code, promo_campaign_id=promo_campaign_id,
+                    max_seat_attempts=max_seat_attempts, seat_poll_delay=seat_poll_delay,
+                    poll=poll, poll_timeout=poll_timeout, poll_interval=poll_interval,
+                    timeout_seconds=timeout_seconds, session_factory=session_factory,
+                    log=log, _expired_retries=_expired_retries - 1,
+                )
+            raise CardPaymentError(
+                "checkout_session_expired",
+                detail=(
+                    f"该账号的 checkout confirm 持续返回 expired（{where}；"
+                    "实测全新会话同样如此，是账号级卡死而非单会话问题）；换账号再试"
+                ),
+            )
+
+        def _pay_hosted_session(
+            created: dict[str, Any], detail: dict[str, Any],
+        ) -> dict[str, Any]:
+            """cs_live 会话直付腿：init → rv_timestamp → ctoken → payment_pages confirm。
+
+            internal confirm 端点只认 oaics（2026-11-26 实测 400）；cs_live
+            会话（hosted 长链 + custom 分流）由 Stripe 自己的 payment_pages
+            confirm 支付。反自动化依赖 init_checksum（init 响应发）+
+            rv_timestamp（纯计算）+ mids；js_checksum 当前部署已删除。
+            ⚠️ hosted 会话要求买家 email（checkout_email_missing），且
+            customer_data 与 confirmation_token 互斥 —— email 必须烘进
+            ctoken 的 billing_details。
+            """
+            from regix.services import payment_pages as pp
+
+            buyer_email = str(billing.get("email") or "").strip()
+            if not buyer_email:
+                raise CardPaymentError(
+                    "billing_fields_missing",
+                    detail="cs_live/hosted 会话要求买家 email（billing.email）",
+                )
+            pk = str(
+                deep_find(created, {"publishable_key", "stripe_publishable_key"})
+                or deep_find(detail, {"publishable_key", "stripe_publishable_key"})
+                or DEFAULT_STRIPE_PK,
+            )
+            init = pp.init_payment_page(
+                session, checkout_id, pk, timeout=timeout_seconds,
+            )
+            init_checksum = str(init.get("init_checksum") or "")
+            due = int((init.get("total_summary") or {}).get("due") or 0)
+            currency_value = str(init.get("currency") or "").strip().upper() or "USD"
+            consent_required = str(
+                (init.get("consent_collection") or {}).get("terms_of_service") or "",
+            ) == "required"
+            log(f"[card-pay] payment_pages init: due={due} {currency_value} checksum={init_checksum[:8]}…")
+
+            return_url_value = str(
+                deep_find(detail, {"return_url", "returnUrl"})
+                or f"{CHATGPT_BASE}/checkout/verify?stripe_session_id={checkout_id}"
+                   f"&processor_entity={processor_entity}&plan_type={plan_key}"
+            )
+            mids = mint_device_ids(
+                session, merchant_host="chatgpt.com", ua=CARD_UA,
+            )
+            salts = pp.fetch_build_salts(session)
+            rv_timestamp = pp.compute_rv_timestamp(salts)
+            build = fetch_stripe_build(session)
+            client_session_id = str(uuid4())
+            elements = None
+            if due:
+                try:
+                    elements = fetch_elements_session(
+                        pk=pk, amount=due, currency=currency_value,
+                        client_session_id=client_session_id, session=session,
+                    )
+                except CardPaymentError as exc:
+                    log(f"[card-pay] elements/sessions 降级跳过: {exc.code}")
+            zero_amount = due == 0
+            ctoken, card_preview = create_confirmation_token(
+                pk=pk, card=card, billing=billing,
+                return_url=return_url_value,
+                currency=currency_value or None,
+                amount=due or None,
+                device_ids=mids, elements_session=elements,
+                client_session_id=client_session_id, build=build,
+                time_on_page=24000, session=session,
+                setup_future_usage=None if zero_amount else "off_session",
+                intent_mode="setup" if zero_amount else "subscription",
+            )
+            confirmed = pp.confirm_payment_page(
+                session, checkout_id, pk, ctoken,
+                expected_amount=due,
+                return_url=return_url_value,
+                mids=mids,
+                rv_timestamp=rv_timestamp,
+                init_checksum=init_checksum,
+                consent_terms_required=consent_required,
+                timeout=60.0,
+            )
+            intent_status, next_action_url = pp.hosted_confirm_status(confirmed)
+            status = (
+                "succeeded" if intent_status in {"succeeded", "complete", "completed", "paid"}
+                else "requires_action" if next_action_url
+                else intent_status or "processing"
+            )
+            return _result(
+                status == "succeeded", status, checkout_id, processor_entity, checkout_url,
+                plan_key, country, currency_value, due, promo, card_preview,
+                started, intent_status=intent_status, next_action_url=next_action_url,
+                activation_url=return_url_value,
+            )
+
         # ── 1. create：Team 降席舞步（2 席 → min_seats=1 → 1 席）──
         create_seats = max(1, int(seats or 1))
         body = build_custom_checkout_body(
@@ -756,9 +919,24 @@ def pay_with_card(
             seats=create_seats if create_seats >= 2 else 2,
         )
         checkout_id = ""
-        processor_entity = ""
+        processor_entity = str(processor_entity or "").strip()
         detail: dict[str, Any] = {}
-        if plan_key == "team" and create_seats == 1:
+        created: dict[str, Any] = {}
+        if direct_checkout_id:
+            # 同会话直付：跳过 create/降席，卡直接打在调用方指定的会话上。
+            checkout_id = direct_checkout_id
+            entity = processor_entity or "openai_llc"
+            detail = checkout_detail(
+                session, checkout_id,
+                processor_entity=entity, headers=headers,
+                timeout_seconds=timeout_seconds,
+            )
+            if _session_expired(detail):
+                return _on_expired(f"detail，id={checkout_id}")
+            processor_entity = str(
+                deep_find(detail, {"processor_entity", "processorEntity"}) or entity,
+            )
+        elif plan_key == "team" and create_seats == 1:
             created: dict[str, Any] = {}
             reached_one_seat = False
             for attempt in range(1, max(1, int(max_seat_attempts)) + 1):
@@ -772,11 +950,6 @@ def pay_with_card(
                     log(f"[card-pay] create #{attempt} 未返回 checkout_session_id")
                     time.sleep(seat_poll_delay)
                     continue
-                if checkout_id.startswith("cs_"):
-                    raise CardPaymentError(
-                        "checkout_hosted_returned",
-                        detail="OpenAI 返回了 hosted cs_ 会话；本流程只支持 custom oaics_",
-                    )
                 processor_entity = str(
                     deep_find(created, {"processor_entity", "processorEntity"}) or "openai_llc",
                 )
@@ -785,6 +958,10 @@ def pay_with_card(
                     processor_entity=processor_entity, headers=headers,
                     timeout_seconds=timeout_seconds,
                 )
+                # ⚠️ OpenAI 复用旧 checkout 时会把过期会话原样发回来：
+                #    在死会话上轮询 min_seats 没有意义，直接重建。
+                if _session_expired(detail):
+                    return _on_expired(f"min_seats 轮询，id={checkout_id}")
                 minimum = deep_find(detail, {"business_minimum_seats", "businessMinimumSeats"})
                 try:
                     minimum = int(minimum) if minimum is not None else 2
@@ -815,6 +992,8 @@ def pay_with_card(
                 processor_entity=processor_entity, headers=headers,
                 timeout_seconds=timeout_seconds,
             )
+            if _session_expired(detail):
+                return _on_expired(f"降席后 detail，id={checkout_id}")
         else:
             created = _checkout_call(
                 session, "POST", CHECKOUT_API, headers, body, timeout_seconds,
@@ -823,11 +1002,6 @@ def pay_with_card(
             checkout_id = str(found or "")
             if not checkout_id:
                 raise CardPaymentError("checkout_no_session")
-            if checkout_id.startswith("cs_"):
-                raise CardPaymentError(
-                    "checkout_hosted_returned",
-                    detail="OpenAI 返回了 hosted cs_ 会话；本流程只支持 custom oaics_",
-                )
             processor_entity = str(
                 deep_find(created, {"processor_entity", "processorEntity"}) or "openai_llc",
             )
@@ -836,6 +1010,8 @@ def pay_with_card(
                 processor_entity=processor_entity, headers=headers,
                 timeout_seconds=timeout_seconds,
             )
+            if _session_expired(detail):
+                return _on_expired(f"detail，id={checkout_id}")
 
         checkout_url = str(
             deep_find(detail, {"url", "checkout_url", "checkoutUrl"})
@@ -848,6 +1024,12 @@ def pay_with_card(
         if effective_proxy:
             remember_payment_proxy(checkout_id, effective_proxy)
 
+        # ── 1.5 会话族路由：cs_live 走 payment_pages 直付腿（2026-12-01 逆向，
+        #     hosted 长链与 custom 分流两类会话都用这条腿付，实网 402 验证
+        #     一路打到发卡侧）；oaics 才走下面的 internal confirm。──
+        if checkout_id.startswith("cs_"):
+            return _pay_hosted_session(created, detail)
+
         # ── 2. Stripe 腿（同一 session，见函数头注释）──
         pk = str(
             deep_find(detail, {"stripe_publishable_key", "publishable_key", "publishableKey"})
@@ -859,6 +1041,10 @@ def pay_with_card(
         currency_found = deep_find(detail, {"currency"})
         amount = int(amount) if isinstance(amount, int) else None
         currency_value = str(currency_found or currency).strip().upper()
+        # 0 元单（首月免费等）：Stripe 腿走 SetupIntent —— elements mode=setup、
+        # 不带 amount / setup_future_usage，client_context 也标 setup
+        # （2026-12-01 站内支付实测口径）。
+        zero_amount = amount == 0
 
         client_session_id = str(uuid4())
         time_on_page = 24000
@@ -868,6 +1054,7 @@ def pay_with_card(
                 elements = fetch_elements_session(
                     pk=pk, amount=amount, currency=currency_value,
                     client_session_id=client_session_id, session=session,
+                    mode="setup" if zero_amount else "subscription",
                 )
                 log(f"[card-pay] elements session={elements['session_id']}")
             except CardPaymentError as exc:
@@ -889,6 +1076,8 @@ def pay_with_card(
             device_ids=device_ids, elements_session=elements,
             client_session_id=client_session_id, build=build,
             time_on_page=time_on_page, session=session,
+            setup_future_usage=None if zero_amount else "off_session",
+            intent_mode="setup" if zero_amount else "subscription",
         )
 
         # ── 3. ChatGPT confirm：带 Sentinel；401/403 重铸一次再试 ──
@@ -930,6 +1119,14 @@ def pay_with_card(
                 "checkout_confirm_rejected", detail=confirm_status,
             )
 
+        # 支付后的激活页（chatgpt.com/payments/success-team?…）：扣款成功
+        # 后要打开一次订阅才生效 —— 站点的 paid_awaiting_activation 语义。
+        activation_url = str(
+            confirmed.get("confirm_return_url")
+            or deep_find(confirmed, {"confirm_return_url", "confirmReturnUrl"})
+            or "",
+        )
+
         client_secret = str(
             confirmed.get("client_secret")
             or deep_find(confirmed, {"client_secret", "clientSecret"})
@@ -941,7 +1138,12 @@ def pay_with_card(
                     True, "succeeded", checkout_id, processor_entity, checkout_url,
                     plan_key, country, currency_value, amount, promo, card_preview,
                     started, detail_status=str(confirm_status),
+                    activation_url=activation_url,
                 )
+            if confirm_status == "expired":
+                # 会话在 confirm 时才暴露过期（estrella/cruz 实测形态）：
+                # 卡已经过一次 Stripe，但绝不在这个死会话上继续，重建整链。
+                return _on_expired(f"confirm，id={checkout_id}")
             raise CardPaymentError(
                 "checkout_confirm_no_secret",
                 # 只带状态与响应键名（无敏感值），线上诊断全靠它
@@ -984,6 +1186,7 @@ def pay_with_card(
             status == "succeeded", status, checkout_id, processor_entity, checkout_url,
             plan_key, country, currency_value, amount, promo, card_preview,
             started, intent_status=intent_status, next_action_url=next_action_url,
+            activation_url=activation_url,
         )
 
         # ── 5. 轮询 checkout 终态（3DS 后用户在银行页完成挑战）──
@@ -1044,6 +1247,7 @@ def _result(
     next_action_url: str = "",
     detail_status: str = "",
     checkout_status: str = "",
+    activation_url: str = "",
 ) -> dict[str, Any]:
     return {
         "ok": ok,
@@ -1060,6 +1264,8 @@ def _result(
         "intent_status": intent_status,
         "checkout_status": checkout_status or detail_status,
         "next_action_url": next_action_url,
+        # 扣款成功后需打开一次才生效（站点 paid_awaiting_activation 语义）
+        "activation_url": activation_url,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
 
@@ -1083,6 +1289,8 @@ def pay_with_card_for_account(
     poll_timeout: float = POLL_TIMEOUT_DEFAULT,
     poll_interval: float = POLL_INTERVAL_DEFAULT,
     timeout_seconds: float = 30.0,
+    checkout_id: str = "",
+    processor_entity: str = "",
 ) -> dict[str, Any]:
     """给库里已注册的账号走卡直付。token/cookie/device 走库，卡数据只进内存。
 
@@ -1159,6 +1367,8 @@ def pay_with_card_for_account(
             poll_timeout=poll_timeout,
             poll_interval=poll_interval,
             timeout_seconds=timeout_seconds,
+            checkout_id=checkout_id,
+            processor_entity=processor_entity,
         )
     except CardPaymentError as exc:
         # 与 generate_payment_link_for_account 同口径：把 token 口径问题从

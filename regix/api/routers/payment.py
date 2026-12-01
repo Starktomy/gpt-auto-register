@@ -54,7 +54,6 @@ _ERROR_MESSAGES = {
     "card_cvc_invalid": "CVC 需 3-4 位",
     "billing_fields_missing": "{detail}",
     "checkout_update_failed": "降席 update 被拒绝，优惠码或账号状态可能不支持 1 席",
-    "checkout_hosted_returned": "OpenAI 返回了 hosted 会话，本流程只支持 custom checkout",
     "stripe_pk_missing": "checkout 响应里没有 Stripe publishable key",
     "stripe_elements_failed": "Stripe elements/sessions 失败（HTTP {http_status}）",
     "stripe_fingerprint_failed": "Stripe 设备指纹被拒（m.stripe.com/6）",
@@ -66,7 +65,14 @@ _ERROR_MESSAGES = {
     "checkout_confirm_rejected": "OpenAI 拒绝了 confirm：{detail}",
     "checkout_confirm_no_secret": "confirm 未返回 client_secret，支付未完成",
     "min_seats_unreachable": "降席失败：{detail}，这个号或区域当前不支持 1 席 Team",
+    "checkout_session_expired": "该账号 checkout 持续 expired：{detail}",
     "payment_proxy_unavailable": "出口代理无法满足账单国家要求：{detail}",
+    # ── payment_pages（cs_live）直付腿 ──
+    "billing_fields_missing": "{detail}",
+    "stripe_salts_unavailable": "Stripe 构建盐不可用：{detail}",
+    "payment_pages_init_failed": "payment_pages 初始化失败（HTTP {http_status}）：{detail}",
+    "payment_pages_confirm_failed": "payment_pages confirm 失败（HTTP {http_status}）：{detail}",
+    "payment_pages_confirm_rejected": "会话状态不满足 confirm：{detail}",
 }
 
 
@@ -114,6 +120,12 @@ class CardPayReq(BaseModel):
         True,
         description="支付前保证出口国家与账单国家一致：账号代理先验活，"
                     "不匹配时用 proxykit 供应商按国家生成 sticky 代理并逐条检测",
+    )
+    checkout_id: str = Field(
+        "",
+        description="已有 oaics 会话 id；留空走 create+降席。拒卡后同会话换卡"
+                    "重试就填上一次返回的 checkout_id（站点 change-payment 的"
+                    "直连等价物）",
     )
     poll: bool = Field(True, description="confirm 后是否轮询 checkout 终态")
 
@@ -192,12 +204,16 @@ def api_payment_profiles(proxy: str = ""):
     so their status is included too.
     """
     from ...services.payment import detect_exit_country
+    from ...services.payment import billing_countries
     from ...services.payment_proxy import provider_status
 
     return {
         "ok": True,
         "exit_country": detect_exit_country(proxy),
         "proxy_providers": provider_status(),
+        # 上游接受的全部账单国家（2026-12-01 实测 94 国矩阵）：
+        # 卡直付的 country/currency 不限于上面的精选预设。
+        "countries": billing_countries(),
         "items": [
             {
                 "id": item.id,
@@ -269,6 +285,7 @@ def api_payment_card(req: CardPayReq):
             promo_campaign_id=req.promo_campaign_id,
             proxy=req.proxy,
             auto_proxy=bool(req.auto_proxy),
+            checkout_id=req.checkout_id,
             poll=bool(req.poll),
         )
     except CardPaymentError as exc:

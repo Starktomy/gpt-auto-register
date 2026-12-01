@@ -250,6 +250,14 @@ Stripe `payment_intents/confirm`。链路字段集来自 reverse-short-checkout
   已配置的供应商（`~/.config/proxykit/config.json` 或
   `PROXYKIT_<KEY>_TEMPLATE`）按目标国家生成 **sticky** 代理并逐条检测
   （`check_proxy`：出口 IP + 国家 + 延迟），检测通过才进支付链。
+- **两条 confirm 路都支持（2026-12-01 起）**：create 返回 `oaics_` 走
+  ChatGPT internal confirm；返回 `cs_live_`（hosted 长链与 custom 分流
+  两种）走 Stripe `payment_pages/{cs}/confirm` 直付腿 —— 反自动化依赖
+  init_checksum（init 响应服务端发）+ rv_timestamp（纯 Python 计算，
+  构建盐从 v3 loader 现抓）+ mids，旧仓库传说的 `js_checksum` 当前部署
+  已删除。详见 `docs/PAYMENT_PAGES.md`。
+  hosted 会话要求买家 email：必须烘进 ctoken 的 `billing_details.email`
+  （与 confirm 顶层 `customer_data` 互斥）。
 - **整条链同一出口 IP**：ChatGPT checkout、Sentinel、Stripe 腿、状态轮询
   共用同一个 session（同一代理、同一连接池）；生成的代理开满 90 分钟
   sticky 会话（SwiftProxy 家族上限，按各家 max_ttl 收敛），3DS 后的状态
@@ -259,6 +267,20 @@ Stripe `payment_intents/confirm`。链路字段集来自 reverse-short-checkout
   校验，允许与支付区域不同（表单里可单独填）；留空才缺省跟随支付国家。
   与出口 IP 强校验的是 checkout 的 `billing_details.country`，那部分由
   上面的出口对齐保证。
+- **结账国家全矩阵（2026-12-01 实测 94 国）**：卡直付的
+  `billing_details.country` 不限于精选预设 —— 上游接受 94 个国家
+  （US $25/席/月，大量亚非拉国家按 USD 计价），币种跟随国家，
+  `/api/payment/profiles` 的 `countries` 字段返回全表。
+- **扣款后需激活**：confirm 响应的 `confirm_return_url` 以
+  `activation_url` 返回 —— 已扣款但要打开一次 ChatGPT 订阅才生效，
+  前端提供「打开 ChatGPT 完成激活」按钮。
+- **同会话换卡重试**：请求带 `checkout_id` 时跳过 create/降席，直接对
+  已有会话支付（`oaics_` 走 internal confirm、`cs_live_` 走 payment_pages
+  confirm）—— 拒卡后换卡重试同一个订单（站点 change-payment 的直连
+  等价物）；会话过期时直接报错、不自动重建。
+- **0 元单走 SetupIntent**：首月免费类优惠 `amount_due=0` 时，Stripe 腿
+  自动切 `mode=setup`（不带 amount / setup_future_usage），confirm 出
+  `seti_` 走 `setup_intents/confirm`。
 - Codex token 口径与生成支付链接完全一致，缺 RT 时同样提示「重登换
   Codex token」。
 
@@ -266,6 +288,11 @@ Stripe `payment_intents/confirm`。链路字段集来自 reverse-short-checkout
 （国家匹配出口代理）+ `POST /api/payment/card`（WebUI 入口）。Sentinel 走
 `chatgpt_checkout` flow，复用注册链的 QuickJS 真实 SDK 路径，confirm
 401/403 时重铸一次再试。
+
+**多卡实测口径**：一张卡一次独立会话、一个**没被其他卡用过的账号**——
+同一账号短窗口连试多张卡是发卡侧与 Stripe Radar 的典型盗卡测试特征，
+decline 会叠加进该账号的风控画像。账号轮换使用，两次实测之间不复用
+刚被拒的 checkout 会话。
 
 **出口 IP 会沿用注册时的代理**：注册用的代理存在 `registered.extra.proxy`，
 支付链接和批量「检查 Plus」在没显式指定代理时都会用它，避免一个号注册在一个 IP、

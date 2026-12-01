@@ -73,6 +73,20 @@ class _Session:
 # ─────────────────────── pure helpers ───────────────────────
 
 
+def test_billing_country_matrix_matches_upstream():
+    """2026-12-01 上游实测的账单国家矩阵：94 国、US 行为 USD 25/席/月。"""
+    from regix.services.payment import billing_countries
+
+    rows = billing_countries()
+    assert len(rows) == 94
+    us = next(row for row in rows if row["country"] == "US")
+    assert us["currency"] == "USD" and us["unit_amount"] == 25
+    assert us["tax_inclusive"] is False
+    # RS/CH/PE/ME 为含税价
+    rs = next(row for row in rows if row["country"] == "RS")
+    assert rs["tax_inclusive"] is True
+
+
 def test_normalize_plan_accepts_aliases():
     assert normalize_plan("") == "plus"
     assert normalize_plan("Plus") == "plus"

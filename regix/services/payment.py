@@ -56,6 +56,58 @@ CANCEL_URL = "https://chatgpt.com/#pricing"
 PLAN_PLUS = "chatgptplusplan"
 PLAN_TEAM = "chatgptteamplan"
 
+# 2026-12-01 实测自 aitools.jinmotech.com /api/price-reference（官方上游
+# 的 Team 月付矩阵）：OpenAI checkout 接受的 billing_details.country 远多
+# 于上面的精选预设 —— 卡直付/链接生成时这些国家全部合法。
+# 行结构: (国家, 币种, 每席月价[最小货币单位], 税是否含在价内)
+BILLING_COUNTRY_MATRIX: tuple[tuple[str, str, float, bool], ...] = (
+    ("EG", "EGP", 1150, False), ("PH", "PHP", 1450, False), ("TH", "THB", 780, False),
+    ("TZ", "TZS", 64800, False), ("NG", "NGN", 33600, False), ("ZA", "ZAR", 400, False),
+    ("SE", "SEK", 220, False), ("GB", "GBP", 18, False), ("CA", "CAD", 34, False),
+    ("US", "USD", 25, False), ("SG", "SGD", 32, False), ("FR", "EUR", 21.67, False),
+    ("CI", "USD", 25, False), ("ET", "USD", 25, False), ("GH", "USD", 25, False),
+    ("KE", "USD", 25, False), ("MU", "USD", 25, False), ("UG", "USD", 25, False),
+    ("IN", "INR", 2250, False), ("ID", "IDR", 421000, False), ("VN", "VND", 649000, False),
+    ("MY", "MYR", 97, False), ("PK", "PKR", 7000, False), ("JP", "JPY", 3850, False),
+    ("KR", "KRW", 36100, False), ("TW", "TWD", 790, False), ("KZ", "KZT", 12300, False),
+    ("AU", "AUD", 35, False), ("NZ", "NZD", 41, False), ("DE", "EUR", 21.85, False),
+    ("IT", "EUR", 21.31, False), ("ES", "EUR", 21.49, False), ("NL", "EUR", 21.49, False),
+    ("IE", "EUR", 21.14, False), ("AT", "EUR", 21.67, False), ("BE", "EUR", 21.49, False),
+    ("PT", "EUR", 21.14, False), ("FI", "EUR", 20.72, False), ("GR", "EUR", 20.97, False),
+    ("HR", "EUR", 20.8, False), ("EE", "EUR", 20.97, False), ("BG", "EUR", 21.67, False),
+    ("RS", "EUR", 25.2, True), ("SK", "EUR", 21.14, False), ("SI", "EUR", 21.31, False),
+    ("LT", "EUR", 21.49, False), ("LV", "EUR", 21.49, False), ("LU", "EUR", 22.22, False),
+    ("CY", "EUR", 21.85, False), ("MT", "EUR", 22.03, False), ("IS", "EUR", 21, False),
+    ("ME", "EUR", 25.41, True), ("NO", "NOK", 240, False), ("DK", "DKK", 160, False),
+    ("CH", "CHF", 20.54, True), ("PL", "PLN", 89, False), ("CZ", "CZK", 510, False),
+    ("RO", "RON", 110, False), ("HU", "HUF", 7950, False), ("AE", "AED", 92, False),
+    ("SA", "SAR", 94, False), ("QA", "QAR", 91, False), ("IL", "ILS", 78, False),
+    ("BR", "BRL", 130, False), ("MX", "MXN", 430, False), ("CL", "CLP", 21600, False),
+    ("CO", "COP", 91400, False), ("PE", "PEN", 99.12, True), ("TR", "USD", 25, False),
+    ("AR", "USD", 25, False), ("UA", "USD", 25, False), ("GE", "USD", 25, False),
+    ("AM", "USD", 25, False), ("AZ", "USD", 25, False), ("UZ", "USD", 25, False),
+    ("KW", "USD", 25, False), ("BH", "USD", 25, False), ("OM", "USD", 25, False),
+    ("JO", "USD", 25, False), ("BD", "USD", 25, False), ("KH", "USD", 25, False),
+    ("LK", "USD", 25, False), ("NP", "USD", 25, False), ("MM", "USD", 25, False),
+    ("LA", "USD", 25, False), ("MN", "USD", 25, False), ("UY", "USD", 25, False),
+    ("EC", "USD", 25, False), ("CR", "USD", 25, False), ("PA", "USD", 25, False),
+    ("SR", "USD", 25, False), ("MA", "USD", 25, False), ("DZ", "USD", 25, False),
+    ("TN", "USD", 25, False),
+)
+
+
+def billing_countries() -> list[dict]:
+    """上游接受的全部账单国家（country/currency/每席月价/含税标志）。"""
+    return [
+        {
+            "country": country,
+            "currency": currency,
+            "unit_amount": unit,
+            "tax_inclusive": tax_in,
+        }
+        for country, currency, unit, tax_in in BILLING_COUNTRY_MATRIX
+    ]
+
 _STRIPE_HOST = "checkout.stripe.com"
 _OPENAI_HOST = "pay.openai.com"
 
