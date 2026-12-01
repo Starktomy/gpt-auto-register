@@ -112,8 +112,11 @@ def api_test_mail():
 @router.get("/api/mail/orders")
 def api_mail_orders(limit: int = 200, offset: int = 0):
     """本机记录的 Remail 订单列表。"""
+    limit = max(1, min(int(limit or 200), 500))
+    offset = max(0, int(offset or 0))
     items = db.list_remail_orders(limit=limit, offset=offset)
-    return {"ok": True, "items": items, "total": len(items)}
+    total = db.count_remail_orders()
+    return {"ok": True, "items": items, "total": total}
 
 
 class RemailOrderReq(BaseModel):
@@ -236,6 +239,73 @@ def api_bulk_delete_mail_orders(req: BulkDeleteOrdersReq):
     """批量删除本地订单记录。"""
     n = db.delete_remail_orders(req.order_nos)
     return {"ok": True, "deleted": n, "items": db.list_remail_orders()}
+
+
+@router.get("/api/mail/pool/{email}/messages")
+def api_mail_pool_messages(email: str, limit: int = 15, keyword: str = ""):
+    """通过 mailkit 查看号池内 Outlook / IMAP 邮箱的近期邮件与提取出的验证码。"""
+    from mailkit import ImapMailbox, MailError, OutlookMailbox
+
+    account = db.get_account(email)
+    if not account:
+        raise HTTPException(404, f"号池里没有邮箱: {email}")
+    kind = (account.get("kind") or "outlook").strip().lower()
+    limit = max(1, min(int(limit or 15), 50))
+    settings = db.get_mail_settings()
+
+    try:
+        if kind == "outlook":
+            mb = OutlookMailbox(
+                account["email"],
+                client_id=account.get("client_id") or "",
+                refresh_token=account.get("refresh_token") or "",
+            )
+        elif kind == "imap":
+            from ...providers.mail.imap import ImapMailProvider
+
+            default_host = str(settings.get("imap_default_host") or "").strip()
+            default_port = int(settings.get("imap_default_port") or 993)
+            host, port = ImapMailProvider._split_host_port(
+                account.get("relay_url") or "",
+                default_host=default_host,
+                default_port=default_port,
+            )
+            if not host:
+                raise HTTPException(400, "该 IMAP 账号未配置服务器地址")
+            mb = ImapMailbox(account["email"], account.get("password") or "", host=host, port=port)
+        else:
+            raise HTTPException(400, f"{kind} 类型暂不支持 mailkit 实时读信")
+
+        msgs = mb.list_messages(keyword=keyword.strip(), limit=limit)
+        codes = mb.extract_codes(limit=min(limit, 15), keyword=keyword.strip())
+    except HTTPException:
+        raise
+    except MailError as exc:
+        raise HTTPException(502, f"mailkit 取信失败: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"取信异常: {exc}") from exc
+
+    code_by_mid = {c.message_id: c.code for c in codes if c.message_id}
+    items = [
+        {
+            "id": m.id,
+            "subject": m.subject or "",
+            "sender": m.from_addr or "",
+            "date": m.date or "",
+            "folder": m.folder or "",
+            "source": m.source or "",
+            "snippet": (m.snippet or "")[:240],
+            "verificationCode": code_by_mid.get(m.id, ""),
+        }
+        for m in msgs
+    ]
+    return {
+        "ok": True,
+        "email": account["email"],
+        "kind": kind,
+        "items": items,
+        "codes": [c.as_dict() for c in codes],
+    }
 
 
 @router.get("/api/mail/wallet")

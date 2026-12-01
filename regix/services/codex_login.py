@@ -38,20 +38,18 @@ class CodexLoginError(RuntimeError):
 
 
 def build_mail_provider(email: str):
+    from regix.providers.mail import MailProviderError, create_mail_provider
+
     row = db.get_account(email)
     if not row:
         raise CodexLoginError(f"号池里没有 {email}，取不到验证码用的邮箱凭证")
     kind = (row.get("kind") or "outlook").strip().lower()
-    if kind != "outlook":
-        raise CodexLoginError(f"暂只支持 outlook 号池重登（当前是 {kind}）")
-    from regix.providers.mail.outlook import OutlookMailProvider
-
-    return OutlookMailProvider(
-        email=email,
-        password=row.get("password") or "",
-        client_id=row.get("client_id") or "",
-        refresh_token=row.get("refresh_token") or "",
-    )
+    if kind not in {"outlook", "imap"}:
+        raise CodexLoginError(f"暂只支持 outlook / imap 号池重登（当前是 {kind}）")
+    try:
+        return create_mail_provider(kind, db.get_mail_settings(), row)
+    except (MailProviderError, ValueError) as exc:
+        raise CodexLoginError(f"构造 {kind} 邮箱客户端失败: {exc}") from exc
 
 
 def _build_sms_callback() -> Optional[PhoneCallbackController]:
@@ -151,22 +149,33 @@ def login_and_exchange(
         raise CodexLoginError("重登成功但没有拿到 refresh_token")
 
     if save:
-        # save_registered 是整行替换：空值不覆盖旧的密码 / 2FA secret，
-        # 但 token 三件套会照常换成新的（这里正是我们要的）。
-        db.save_registered(
-            {
+        # 只更新 token 三件套，绝不覆盖已有的 session_json / extra_json（proxy、plus_check、abnormal）。
+        # 原来走 save_registered 会整行 INSERT OR REPLACE，把注册代理、套餐检查结果和 session_json 全部抹掉。
+        updated = db.update_registered_tokens(
+            normalized,
+            access_token=str(result.get("access_token") or "") or None,
+            refresh_token=refresh_token,
+            id_token=str(result.get("id_token") or "") or None,
+        )
+        new_session_token = str(result.get("session_token") or "").strip()
+        if not updated or new_session_token:
+            payload = {
                 "email": normalized,
                 "password": password,
                 "access_token": str(result.get("access_token") or row.get("access_token") or ""),
-                "session_token": str(result.get("session_token") or row.get("session_token") or ""),
+                "session_token": new_session_token or str(row.get("session_token") or ""),
                 "refresh_token": refresh_token,
                 "id_token": str(result.get("id_token") or row.get("id_token") or ""),
                 "cookie_header": str(row.get("cookie_header") or ""),
                 "device_id": str(row.get("device_id") or ""),
+                "csrf_token": str(row.get("csrf_token") or ""),
                 "totp_secret": str(row.get("totp_secret") or ""),
                 "totp_factor_id": str(row.get("totp_factor_id") or ""),
+                "session_json": str(row.get("session_json") or ""),
             }
-        )
+            if isinstance(row.get("extra"), dict):
+                payload.update(row["extra"])
+            db.save_registered(payload)
         logger.info("[codex-login] %s 已写入新的 refresh_token", normalized)
 
     return flow, result, row

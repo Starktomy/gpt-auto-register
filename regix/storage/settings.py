@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import json
 
-from .database import _conn, _db, _lock
+from .database import _db, _lock
 
 
-# ──────────────────────── settings (KV) ────────────────────────
+def _parse_bool_flag(value) -> str:
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return "1" if str(value or "").strip().lower() in ("1", "true", "yes", "on") else "0"
+
+
+def _is_truthy(value) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _mask_secret(value: str | None) -> str:
+    return "***" if value else ""
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -251,12 +262,7 @@ def save_sms_config(data: dict) -> None:
     # 布尔字段（前端传 '0'/'1' 或 bool）
     for key in ("sms_enabled", "sms_reuse_phone", "sms_auto_country", "sms_strict_whitelist"):
         if key in data:
-            v = data[key]
-            if isinstance(v, bool):
-                batch[key] = "1" if v else "0"
-            else:
-                s = str(v).strip().lower()
-                batch[key] = "1" if s in ("1", "true", "yes", "on") else "0"
+            batch[key] = _parse_bool_flag(data[key])
     # API key（'***' 不修改）
     if data.get("sms_api_key") and data["sms_api_key"] != "***":
         batch["sms_api_key"] = str(data["sms_api_key"]).strip()
@@ -268,7 +274,7 @@ def get_sms_internal_config() -> dict:
     vals = _get_settings_map(list(_SMS_DEFAULTS.keys()))
     out = {k: vals.get(k, default) for k, default in _SMS_DEFAULTS.items()}
     for bool_key in ("sms_enabled", "sms_reuse_phone", "sms_auto_country", "sms_strict_whitelist"):
-        out[bool_key] = out[bool_key] in ("1", "true")
+        out[bool_key] = _is_truthy(out[bool_key])
     return out
 
 
@@ -320,12 +326,7 @@ def save_export_config(data: dict) -> None:
         ("sub2api_enabled", "export_sub2api_enabled"),
     ):
         if key_in in data:
-            v = data[key_in]
-            if isinstance(v, bool):
-                batch[key_out] = "1" if v else "0"
-            else:
-                s = str(v).strip().lower()
-                batch[key_out] = "1" if s in ("1", "true", "yes", "on") else "0"
+            batch[key_out] = _parse_bool_flag(data[key_in])
     # 字符串字段（明文）
     for key_in, key_out in (
         ("cpa_url",            "export_cpa_url"),
@@ -351,13 +352,13 @@ def get_export_internal_config() -> dict:
     """
     vals = _get_settings_map(_EXPORT_KEYS)
     cpa = {
-        "enabled":      vals.get("export_cpa_enabled", "0") in ("1", "true"),
+        "enabled":      _is_truthy(vals.get("export_cpa_enabled", "0")),
         "cpa_url":      vals.get("export_cpa_url", ""),
         "cpa_mgmt_key": vals.get("export_cpa_mgmt_key", ""),
         "cpa_timeout":  vals.get("export_cpa_timeout", "30"),
     }
     sub2api = {
-        "enabled":            vals.get("export_sub2api_enabled", "0") in ("1", "true"),
+        "enabled":            _is_truthy(vals.get("export_sub2api_enabled", "0")),
         "sub2api_url":        vals.get("export_sub2api_url", ""),
         "sub2api_api_key":    vals.get("export_sub2api_api_key", ""),
         "sub2api_group_ids":  vals.get("export_sub2api_group_ids", "2"),

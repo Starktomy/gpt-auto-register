@@ -48,18 +48,26 @@ class OutlookMailProvider(MailProvider):
     @classmethod
     def parse_line(cls, line: str) -> dict:
         parts = line.split("----")
-        if len(parts) != cls.line_segments:
-            raise ValueError(f"需要 4 段（email----password----client_id----refresh_token），实际 {len(parts)} 段")
-        email, password, client_id, refresh = (p.strip() for p in parts)
+        if len(parts) not in (4, 6):
+            raise ValueError(
+                f"需要 4 段（email----password----client_id----refresh_token）"
+                f"或 6 段（含辅邮），实际 {len(parts)} 段"
+            )
+        email, password, client_id, refresh = (p.strip() for p in parts[:4])
         validate_email(email)
         if not client_id:
             raise ValueError("client_id 为空")
         if len(refresh) < 20:
             raise ValueError(f"refresh_token 太短（{len(refresh)} 字符，至少 20）")
-        return {
+        out = {
             "email": email.lower(), "password": password, "client_id": client_id,
             "refresh_token": refresh, "kind": cls.kind,
         }
+        if len(parts) == 6:
+            aux_email, aux_pwd = parts[4].strip(), parts[5].strip()
+            if aux_email and aux_pwd:
+                out["relay_url"] = f"{aux_email}----{aux_pwd}"
+        return out
 
     @property
     def exhausted(self) -> bool:

@@ -28,12 +28,12 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import threading
 import time
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from regix.services.payment import (
-    DEFAULT_STRIPE_PK,
     STRIPE_API_VERSION,
     STRIPE_INIT_BASE,
     build_stripe_init_body,
@@ -50,6 +50,7 @@ _SALT_RE = re.compile(r'"([0-9a-f]{40,64})"')
 # 盐缓存：loader 一次拉取几小时内复用（deploy 不频繁；TTL 到期重抓）。
 _SALT_TTL = 3600.0
 _salt_cache: dict[str, Any] = {}
+_salt_lock = threading.Lock()
 POLL_URL_BASE = "https://api.stripe.com/v1/payment_pages/"
 
 
@@ -60,9 +61,10 @@ def fetch_build_salts(session: Any, *, timeout: float = 20.0) -> dict[str, str]:
     （与 deploy_status 的 deployedRevisions[0] 同值），sv 是第二构建盐。
     """
     now = time.monotonic()
-    cached = _salt_cache.get("value")
-    if cached and now - _salt_cache.get("ts", 0) < _SALT_TTL:
-        return dict(cached)
+    with _salt_lock:
+        cached = _salt_cache.get("value")
+        if cached and now - _salt_cache.get("ts", 0) < _SALT_TTL:
+            return dict(cached)
 
     loader = session.get(LOADER_URL, timeout=timeout, headers={"Accept": "*/*"}).text or ""
     anchor = loader.find(f'"{_RVTS_ANCHOR}"')
@@ -80,8 +82,9 @@ def fetch_build_salts(session: Any, *, timeout: float = 20.0) -> dict[str, str]:
         "sv": salts[1],
         "version": salts[0][:10],
     }
-    _salt_cache["value"] = dict(value)
-    _salt_cache["ts"] = now
+    with _salt_lock:
+        _salt_cache["value"] = dict(value)
+        _salt_cache["ts"] = now
     logger.info("[payment-pages] build salts: rv=%s… version=%s", value["rv"][:16], value["version"])
     return value
 

@@ -7,7 +7,26 @@ import json
 import time
 from typing import Optional
 
-from .database import _conn, _db, _lock
+from .database import _db, _lock
+
+
+def _load_extra_json(raw: Optional[str]) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _unpack_registered_row(row) -> dict:
+    d = dict(row)
+    extra = _load_extra_json(d.pop("extra_json", None))
+    d["extra"] = extra
+    d["proxy"] = str(extra.get("proxy") or "").strip()
+    d["abnormal"] = bool(extra.get("abnormal"))
+    return d
 
 
 # ──────────────────────── 注册结果存储 ────────────────────────
@@ -289,7 +308,7 @@ _IMPORT_COLUMNS = (
 
 
 def import_registered_accounts(rows: list[dict]) -> dict:
-    """Upsert imported credentials, merging with rows that already exist.
+    """Upsert imported credentials atomically, merging with rows that already exist.
 
     Empty fields in the import never wipe an existing value: importing
     ``email----RT`` on top of an account that already has a password / 2FA /
@@ -297,25 +316,54 @@ def import_registered_accounts(rows: list[dict]) -> dict:
     (``extra.proxy``, ``plus_check``) is preserved as well.
     """
     inserted = updated = 0
-    for row in rows or []:
-        email = str((row or {}).get("email") or "").strip().lower()
-        if not email:
-            continue
-        existing = get_registered(email)
-        merged: dict = {"email": email}
-        for column in _IMPORT_COLUMNS:
-            new_value = row.get(column)
-            if new_value not in (None, ""):
-                merged[column] = str(new_value)
-            elif existing:
-                merged[column] = existing.get(column) or ""
-        if existing:
-            # flatten extra so save_registered puts it back under extra_json
-            merged.update(existing.get("extra") or {})
-            updated += 1
-        else:
-            inserted += 1
-        save_registered(merged)
+    now = time.time()
+    with _lock, _db() as con:
+        for row in rows or []:
+            email = str((row or {}).get("email") or "").strip().lower()
+            if not email:
+                continue
+            existing_row = con.execute(
+                "SELECT * FROM registered WHERE email=?", (email,)
+            ).fetchone()
+            existing = _unpack_registered_row(existing_row) if existing_row else None
+            merged: dict = {"email": email}
+            for column in _IMPORT_COLUMNS:
+                new_value = row.get(column)
+                if new_value not in (None, ""):
+                    merged[column] = str(new_value)
+                elif existing:
+                    merged[column] = existing.get(column) or ""
+                else:
+                    merged[column] = ""
+            extra = dict(existing.get("extra") or {}) if existing else {}
+            if existing:
+                updated += 1
+            else:
+                inserted += 1
+            con.execute(
+                "INSERT OR REPLACE INTO registered "
+                "(email, password, access_token, session_token, refresh_token, "
+                "id_token, device_id, csrf_token, cookie_header, "
+                "totp_secret, totp_factor_id, session_json, extra_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    email,
+                    merged.get("password", ""),
+                    merged.get("access_token", ""),
+                    merged.get("session_token", ""),
+                    merged.get("refresh_token", ""),
+                    merged.get("id_token", ""),
+                    merged.get("device_id", ""),
+                    merged.get("csrf_token", ""),
+                    merged.get("cookie_header", ""),
+                    merged.get("totp_secret", ""),
+                    merged.get("totp_factor_id", ""),
+                    str(merged.get("session_json") or "").strip() or None,
+                    json.dumps(extra, ensure_ascii=False) if extra else None,
+                    now,
+                ),
+            )
+        con.commit()
     return {"inserted": inserted, "updated": updated}
 
 
@@ -406,63 +454,61 @@ def update_plus_check(email: str, plus_info: dict) -> None:
         con.commit()
 
 
-def _registered_where(filt: str) -> str:
+def _registered_where(filt: str, search: str = "") -> tuple[str, list]:
+    clauses: list[str] = []
+    args: list = []
     if filt == "has_rt":
-        return "WHERE length(refresh_token) > 0"
-    if filt == "no_rt":
-        return "WHERE coalesce(length(refresh_token),0) = 0"
-    if filt == "unchecked":
-        return "WHERE (extra_json IS NULL OR extra_json NOT LIKE '%\"plus_check\"%')"
-    if filt == "free":
-        return "WHERE extra_json LIKE '%\"status\": \"free\"%'"
-    if filt == "plus":
-        return "WHERE (extra_json LIKE '%\"status\": \"plus_eligible\"%' OR extra_json LIKE '%\"status\": \"plus_active\"%')"
-    if filt == "banned":
-        return "WHERE extra_json LIKE '%\"status\": \"banned\"%'"
-    if filt == "token_invalid":
-        # token_invalid 从 2026-08-10 起会写库，得能筛出来，否则等于埋了：
-        # 它既不在 unchecked 里（已有结论），又不在 free/plus/banned 里。
-        return "WHERE extra_json LIKE '%\"status\": \"token_invalid\"%'"
-    return ""
+        clauses.append("length(refresh_token) > 0")
+    elif filt == "no_rt":
+        clauses.append("coalesce(length(refresh_token),0) = 0")
+    elif filt == "unchecked":
+        clauses.append("(extra_json IS NULL OR json_extract(extra_json, '$.plus_check') IS NULL)")
+    elif filt == "free":
+        clauses.append("json_extract(extra_json, '$.plus_check.status') = 'free'")
+    elif filt == "plus":
+        clauses.append(
+            "json_extract(extra_json, '$.plus_check.status') IN ('plus_eligible', 'plus_active')"
+        )
+    elif filt == "banned":
+        clauses.append("json_extract(extra_json, '$.plus_check.status') = 'banned'")
+    elif filt == "token_invalid":
+        clauses.append("json_extract(extra_json, '$.plus_check.status') = 'token_invalid'")
+    q = (search or "").strip().lower()
+    if q:
+        clauses.append("lower(email) LIKE ?")
+        args.append(f"%{q}%")
+    if not clauses:
+        return "", args
+    return "WHERE " + " AND ".join(clauses), args
 
 
-def count_registered(filter_rt: str = "all") -> int:
+def count_registered(filter_rt: str = "all", search: str = "") -> int:
+    where, args = _registered_where(filter_rt, search=search)
     with _db() as con:
-        cur = con.execute(f"SELECT COUNT(*) FROM registered {_registered_where(filter_rt)}")
+        cur = con.execute(f"SELECT COUNT(*) FROM registered {where}", args)
         return cur.fetchone()[0]
 
 
-def list_registered(limit: int = 20, offset: int = 0, filter_rt: str = "all") -> list[dict]:
-    where = _registered_where(filter_rt)
+def list_registered(
+    limit: int = 20, offset: int = 0, filter_rt: str = "all", search: str = ""
+) -> list[dict]:
+    where, args = _registered_where(filter_rt, search=search)
     with _db() as con:
         cur = con.execute(
             f"SELECT email, password, totp_secret, "
             f"length(access_token) AS at_len, length(session_token) AS st_len, "
             f"length(refresh_token) AS rt_len, extra_json, created_at FROM registered "
             f"{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            (limit, offset),
+            [*args, limit, offset],
         )
         rows = cur.fetchall()
     out: list[dict] = []
     for r in rows:
         d = dict(r)
-        plus = None
-        proxy = ""
-        abnormal = False
-        if d.get("extra_json"):
-            try:
-                extra = json.loads(d["extra_json"])
-                plus = extra.get("plus_check")
-                proxy = str(extra.get("proxy") or "").strip()
-                abnormal = bool(extra.get("abnormal"))
-            except Exception:
-                pass
-        d["plus_check"] = plus
-        # 该号注册时用的代理 + 是否已标注异常。
-        # 代理列是导出「access_token----代理」和配额释放的依据。
-        d["proxy"] = proxy
-        d["abnormal"] = abnormal
-        d.pop("extra_json", None)
+        extra = _load_extra_json(d.pop("extra_json", None))
+        d["plus_check"] = extra.get("plus_check")
+        d["proxy"] = str(extra.get("proxy") or "").strip()
+        d["abnormal"] = bool(extra.get("abnormal"))
         out.append(d)
     return out
 
@@ -484,22 +530,7 @@ def list_registered_full(limit: int = 5000) -> list[dict]:
             (limit,),
         )
         rows = cur.fetchall()
-    out = []
-    for row in rows:
-        d = dict(row)
-        if d.get("extra_json"):
-            try:
-                d["extra"] = json.loads(d["extra_json"])
-            except Exception:
-                d["extra"] = {}
-        else:
-            d["extra"] = {}
-        # 把 extra 里的 proxy / abnormal 平铺到顶层，导出格式直接取 d["proxy"]
-        d["proxy"] = str(d["extra"].get("proxy") or "").strip()
-        d["abnormal"] = bool(d["extra"].get("abnormal"))
-        d.pop("extra_json", None)
-        out.append(d)
-    return out
+    return [_unpack_registered_row(row) for row in rows]
 
 
 def list_registered_by_emails(emails: list[str]) -> list[dict]:
@@ -526,19 +557,7 @@ def list_registered_by_emails(emails: list[str]) -> list[dict]:
                 f"WHERE r.email IN ({placeholders})",
                 part,
             )
-            for row in cur.fetchall():
-                d = dict(row)
-                if d.get("extra_json"):
-                    try:
-                        d["extra"] = json.loads(d["extra_json"])
-                    except Exception:
-                        d["extra"] = {}
-                else:
-                    d["extra"] = {}
-                d["proxy"] = str(d["extra"].get("proxy") or "").strip()
-                d["abnormal"] = bool(d["extra"].get("abnormal"))
-                d.pop("extra_json", None)
-                out.append(d)
+            out.extend(_unpack_registered_row(row) for row in cur.fetchall())
 
     out.sort(key=lambda d: d.get("created_at") or 0, reverse=True)
     return out
@@ -551,64 +570,48 @@ def get_registered(email: str) -> Optional[dict]:
         if not row:
             return None
         out = dict(row)
-    if out.get("extra_json"):
-        try:
-            out["extra"] = json.loads(out["extra_json"])
-        except Exception:
-            out["extra"] = {}
-    else:
-        # 始终给调用方一个 dict，省得每处都写 row.get("extra") or {}
-        out["extra"] = {}
-    out.pop("extra_json", None)
+    out["extra"] = _load_extra_json(out.pop("extra_json", None))
     return out
 
 
-def _release_proxy_rows(rows) -> int:
-    """对预取的 (email, extra_json) 行还配额。返回释放了几个。
-
-    ⚠️ rows 必须是删除**之前**抓出来的快照：这个函数被 delete_all /
-    delete_by_emails 复用，那时 registered 行已经不在库里，现查永远查空。
-    """
+def _release_proxy_rows_on(con, rows, *, update_registered: bool = True) -> int:
+    """在既有事务连接上对 (email, extra_json) 行还配额。"""
     released = 0
-    with _lock, _db() as con:
-        for row in rows:
-            extra = {}
-            raw_extra = row["extra_json"] if "extra_json" in row.keys() else None
-            if raw_extra:
-                try:
-                    extra = json.loads(raw_extra) or {}
-                except Exception:
-                    extra = {}
-            if extra.get("proxy_released"):
-                continue
-            proxy = str(extra.get("proxy") or "").strip()
-            if not proxy:
-                continue
-            con.execute(
-                "UPDATE proxy_pool SET used_count=MAX(0, used_count-1) WHERE proxy=?",
-                (proxy,),
-            )
+    for row in rows:
+        raw_extra = row["extra_json"] if "extra_json" in row.keys() else None
+        extra = _load_extra_json(raw_extra)
+        if extra.get("proxy_released"):
+            continue
+        proxy = str(extra.get("proxy") or "").strip()
+        if not proxy:
+            continue
+        con.execute(
+            "UPDATE proxy_pool SET used_count=MAX(0, used_count-1) WHERE proxy=?",
+            (proxy,),
+        )
+        if update_registered:
             extra["proxy_released"] = True
             con.execute(
                 "UPDATE registered SET extra_json=? WHERE email=?",
                 (json.dumps(extra, ensure_ascii=False), row["email"]),
             )
-            released += 1
+        released += 1
+    return released
+
+
+def _release_proxy_rows(rows) -> int:
+    with _lock, _db() as con:
+        released = _release_proxy_rows_on(con, rows, update_registered=True)
         con.commit()
     return released
 
 
 def _release_proxy_for_emails(emails: list[str]) -> int:
-    """把这些号占用的代理配额还回去。返回释放了几个。
-
-    只对**真正占用过配额**的号释放 —— 用 extra_json.proxy_released 标记位
-    防重复释放（同一个号先标异常再删除，不能减两次）。
-    """
     cleaned = [e.strip().lower() for e in (emails or []) if e and e.strip()]
     if not cleaned:
         return 0
-    rows: list = []
     with _lock, _db() as con:
+        rows: list = []
         for i in range(0, len(cleaned), 500):
             part = cleaned[i:i + 500]
             placeholders = ",".join("?" * len(part))
@@ -616,14 +619,21 @@ def _release_proxy_for_emails(emails: list[str]) -> int:
                 f"SELECT email, extra_json FROM registered WHERE email IN ({placeholders})",
                 part,
             ).fetchall())
-    return _release_proxy_rows(rows)
+        released = _release_proxy_rows_on(con, rows, update_registered=True)
+        con.commit()
+    return released
 
 
 def delete_registered(email: str) -> bool:
-    # 删除前把该号占用的代理配额还回去（账号没了，配额也不该占着）
-    _release_proxy_for_emails([email])
+    key = (email or "").strip().lower()
+    if not key:
+        return False
     with _lock, _db() as con:
-        rc = con.execute("DELETE FROM registered WHERE email=?", (email.lower(),))
+        rows = con.execute(
+            "SELECT email, extra_json FROM registered WHERE email=?", (key,)
+        ).fetchall()
+        _release_proxy_rows_on(con, rows, update_registered=False)
+        rc = con.execute("DELETE FROM registered WHERE email=?", (key,))
         con.commit()
         return rc.rowcount > 0
 
@@ -632,13 +642,17 @@ def delete_registered_by_emails(emails: list[str]) -> int:
     cleaned = [e.strip().lower() for e in (emails or []) if e and e.strip()]
     if not cleaned:
         return 0
-    _release_proxy_for_emails(cleaned)
     total = 0
     with _lock, _db() as con:
         CHUNK = 500
         for i in range(0, len(cleaned), CHUNK):
             part = cleaned[i:i + CHUNK]
             placeholders = ",".join("?" * len(part))
+            rows = con.execute(
+                f"SELECT email, extra_json FROM registered WHERE email IN ({placeholders})",
+                part,
+            ).fetchall()
+            _release_proxy_rows_on(con, rows, update_registered=False)
             rc = con.execute(
                 f"DELETE FROM registered WHERE email IN ({placeholders})",
                 part,
@@ -649,42 +663,36 @@ def delete_registered_by_emails(emails: list[str]) -> int:
 
 
 def delete_all_registered() -> int:
-    # ⚠️ 配额释放靠 registered.extra_json 里的 proxy 键：必须**先抓快照再删**。
-    #    旧实现先 DELETE 后 SELECT，行已经没了 → 配额全悬死在 proxy_pool 里。
     with _lock, _db() as con:
         rows = con.execute(
             "SELECT email, extra_json FROM registered"
         ).fetchall()
+        _release_proxy_rows_on(con, rows, update_registered=False)
         rc = con.execute("DELETE FROM registered")
         con.commit()
-    # 行已删：extra_json 更新自然落空，但配额已凭快照还回池子
-    _release_proxy_rows(rows)
-    return rc.rowcount
+        return rc.rowcount
 
 
 def mark_registered_abnormal(email: str, abnormal: bool = True) -> bool:
-    """标注账号异常（被封 / 额度耗尽 / 不可用）。
-
-    标注为异常时**自动释放该号占用的代理配额** —— 号已经废了，
-    它的 IP 名额应该还回池子里给别的号用。
-    """
+    """标注账号异常（被封 / 额度耗尽 / 不可用），并在同一事务内释放代理配额。"""
     email = str(email or "").strip().lower()
     if not email:
         return False
-    if abnormal:
-        _release_proxy_for_emails([email])
     with _lock, _db() as con:
         row = con.execute(
-            "SELECT extra_json FROM registered WHERE email=?", (email,)
+            "SELECT email, extra_json FROM registered WHERE email=?", (email,)
         ).fetchone()
         if not row:
             return False
-        extra = {}
-        if row["extra_json"]:
-            try:
-                extra = json.loads(row["extra_json"]) or {}
-            except Exception:
-                extra = {}
+        extra = _load_extra_json(row["extra_json"])
+        if abnormal and not extra.get("proxy_released"):
+            proxy = str(extra.get("proxy") or "").strip()
+            if proxy:
+                con.execute(
+                    "UPDATE proxy_pool SET used_count=MAX(0, used_count-1) WHERE proxy=?",
+                    (proxy,),
+                )
+                extra["proxy_released"] = True
         extra["abnormal"] = bool(abnormal)
         con.execute(
             "UPDATE registered SET extra_json=? WHERE email=?",
@@ -699,7 +707,27 @@ def mark_registered_abnormal_by_emails(emails: list[str], abnormal: bool = True)
     if not cleaned:
         return 0
     count = 0
-    for e in cleaned:
-        if mark_registered_abnormal(e, abnormal):
+    with _lock, _db() as con:
+        for email in cleaned:
+            row = con.execute(
+                "SELECT email, extra_json FROM registered WHERE email=?", (email,)
+            ).fetchone()
+            if not row:
+                continue
+            extra = _load_extra_json(row["extra_json"])
+            if abnormal and not extra.get("proxy_released"):
+                proxy = str(extra.get("proxy") or "").strip()
+                if proxy:
+                    con.execute(
+                        "UPDATE proxy_pool SET used_count=MAX(0, used_count-1) WHERE proxy=?",
+                        (proxy,),
+                    )
+                    extra["proxy_released"] = True
+            extra["abnormal"] = bool(abnormal)
+            con.execute(
+                "UPDATE registered SET extra_json=? WHERE email=?",
+                (json.dumps(extra, ensure_ascii=False), email),
+            )
             count += 1
+        con.commit()
     return count

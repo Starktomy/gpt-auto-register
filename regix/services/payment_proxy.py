@@ -20,6 +20,7 @@ OpenAI 校验 ``billing_details.country`` 必须等于请求出口 IP 的国家 
 from __future__ import annotations
 
 import logging
+import threading
 from collections import OrderedDict
 from typing import Callable
 
@@ -44,6 +45,7 @@ DEFAULT_ROUNDS = 2
 # 前端只拿得到掩码 URL，回查凭这个注册表找到原代理。
 _PAYMENT_PROXIES: "OrderedDict[str, str]" = OrderedDict()
 _PAYMENT_PROXIES_MAX = 128
+_PAYMENT_PROXIES_LOCK = threading.Lock()
 
 
 def remember_payment_proxy(checkout_id: str, proxy_url: str) -> None:
@@ -51,14 +53,16 @@ def remember_payment_proxy(checkout_id: str, proxy_url: str) -> None:
     key = str(checkout_id or "").strip()
     if not key or not proxy_url:
         return
-    _PAYMENT_PROXIES[key] = str(proxy_url)
-    _PAYMENT_PROXIES.move_to_end(key)
-    while len(_PAYMENT_PROXIES) > _PAYMENT_PROXIES_MAX:
-        _PAYMENT_PROXIES.popitem(last=False)
+    with _PAYMENT_PROXIES_LOCK:
+        _PAYMENT_PROXIES[key] = str(proxy_url)
+        _PAYMENT_PROXIES.move_to_end(key)
+        while len(_PAYMENT_PROXIES) > _PAYMENT_PROXIES_MAX:
+            _PAYMENT_PROXIES.popitem(last=False)
 
 
 def lookup_payment_proxy(checkout_id: str) -> str:
-    return _PAYMENT_PROXIES.get(str(checkout_id or "").strip(), "")
+    with _PAYMENT_PROXIES_LOCK:
+        return _PAYMENT_PROXIES.get(str(checkout_id or "").strip(), "")
 
 
 class PaymentProxyError(RuntimeError):

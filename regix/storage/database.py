@@ -17,15 +17,12 @@
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
-import sys
 import threading
 from pathlib import Path
-
-_ROOT = Path(__file__).resolve().parents[2]
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
+from typing import Iterator
 
 DB_PATH = Path(
     os.environ.get("WEBUI_DB_PATH")
@@ -40,27 +37,40 @@ DB_PATH = Path(
 # （防止死循环卡在一个始终失败的邮箱上）。
 REMAIL_MAX_ATTEMPTS = 10
 
-_lock = threading.Lock()  # SQLite 写入串行化
+# 可重入锁：支持组合事务在同一线程内安全复用锁而不死锁。
+_lock = threading.RLock()
+_wal_configured_paths: set[str] = set()
+_wal_lock = threading.Lock()
 
 
 def _conn() -> sqlite3.Connection:
-    con = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=30)
+    db_path = Path(DB_PATH)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    path_str = str(db_path)
+    con = sqlite3.connect(path_str, check_same_thread=False, timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA busy_timeout=30000")
+    if path_str not in _wal_configured_paths:
+        with _wal_lock:
+            if path_str not in _wal_configured_paths:
+                con.execute("PRAGMA journal_mode=WAL")
+                _wal_configured_paths.add(path_str)
     return con
 
 
-def _db():
+@contextlib.contextmanager
+def _db() -> Iterator[sqlite3.Connection]:
     """Context manager that opens and reliably closes a SQLite connection."""
-    from contextlib import closing
-
-    return closing(_conn())
+    con = _conn()
+    try:
+        yield con
+    finally:
+        con.close()
 
 
 def init_db():
-    with _db() as con:
+    with _lock, _db() as con:
         _init_db_on(con)
 
 
@@ -174,18 +184,55 @@ def _init_db_on(con: sqlite3.Connection) -> None:
                             -- 本地手动禁用（1=禁用，不再被复用）
             created_at        REAL
         );
+
+        -- 卡库（纯协议支付卡池）。卡号/CVC 只在后端本地库流转，
+        -- 所有列表接口只返回掩码（brand + bin6 + last4），绝不回传完整卡号/CVC。
+        CREATE TABLE IF NOT EXISTS card_pool (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            fingerprint     TEXT UNIQUE NOT NULL,
+            brand           TEXT NOT NULL DEFAULT '',
+            bin6            TEXT NOT NULL DEFAULT '',
+            last4           TEXT NOT NULL DEFAULT '',
+            card_number     TEXT NOT NULL,
+            exp_month       INTEGER NOT NULL,
+            exp_year        TEXT NOT NULL,
+            cvc             TEXT NOT NULL,
+            billing_name    TEXT NOT NULL DEFAULT '',
+            billing_email   TEXT NOT NULL DEFAULT '',
+            billing_line1   TEXT NOT NULL DEFAULT '',
+            billing_line2   TEXT NOT NULL DEFAULT '',
+            billing_city    TEXT NOT NULL DEFAULT '',
+            billing_state   TEXT NOT NULL DEFAULT '',
+            billing_postal  TEXT NOT NULL DEFAULT '',
+            billing_country TEXT NOT NULL DEFAULT '',
+            phone           TEXT NOT NULL DEFAULT '',
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            max_uses        INTEGER NOT NULL DEFAULT 1,
+            used_count      INTEGER NOT NULL DEFAULT 0,
+            failed_count    INTEGER NOT NULL DEFAULT 0,
+            status          TEXT NOT NULL DEFAULT 'available',
+            last_error      TEXT,
+            last_used_at    REAL,
+            last_email      TEXT,
+            note            TEXT NOT NULL DEFAULT '',
+            created_at      REAL
+        );
     """)
     con.commit()
-    # 老 DB migrate：registered 后加的 session_json 列。
-    # ⚠️ registered 是最老的表，存量库必须补这一列，否则 INSERT 报
-    #    "table registered has no column named session_json"。
+    # 老 DB migrate：registered 后加的 session_json / totp_* 列。
+    # ⚠️ registered 是最老的表，存量库必须补这些列。
     cur = con.execute("PRAGMA table_info(registered)")
     reg_cols = {r[1] for r in cur.fetchall()}
-    if "session_json" not in reg_cols:
-        con.execute("ALTER TABLE registered ADD COLUMN session_json TEXT")
-        con.commit()
+    for col, ddl in (
+        ("session_json", "ALTER TABLE registered ADD COLUMN session_json TEXT"),
+        ("totp_secret", "ALTER TABLE registered ADD COLUMN totp_secret TEXT"),
+        ("totp_factor_id", "ALTER TABLE registered ADD COLUMN totp_factor_id TEXT"),
+    ):
+        if col not in reg_cols:
+            con.execute(ddl)
+            con.commit()
 
-    # 老 DB migrate：proxy_pool 后加的三列（proxy_type / cf_blocked / ipv6_*）
+    # 老 DB migrate：proxy_pool 后加的四列（proxy_type / cf_blocked / ipv6_*）
     cur = con.execute("PRAGMA table_info(proxy_pool)")
     pp_cols = {r[1] for r in cur.fetchall()}
     for col, ddl in (
@@ -235,17 +282,6 @@ def _init_db_on(con: sqlite3.Connection) -> None:
     )
     con.commit()
 
-    # 老 DB migrate：registered 的 2FA 两列（totp_secret / totp_factor_id）后期才加。
-    # secret 一次性下发、服务端取不回，务必单独补列持久化。重复执行无副作用。
-    cur = con.execute("PRAGMA table_info(registered)")
-    reg_cols = {r[1] for r in cur.fetchall()}
-    if "totp_secret" not in reg_cols:
-        con.execute("ALTER TABLE registered ADD COLUMN totp_secret TEXT")
-        con.commit()
-    if "totp_factor_id" not in reg_cols:
-        con.execute("ALTER TABLE registered ADD COLUMN totp_factor_id TEXT")
-        con.commit()
-
     # 高频查询索引（排序/筛选/回查）
     con.executescript("""
         CREATE INDEX IF NOT EXISTS idx_registered_created_at ON registered(created_at DESC);
@@ -254,5 +290,6 @@ def _init_db_on(con: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_remail_orders_email ON remail_orders(email);
         CREATE INDEX IF NOT EXISTS idx_remail_orders_received_at ON remail_orders(received_at DESC);
         CREATE INDEX IF NOT EXISTS idx_proxy_pool_pick ON proxy_pool(enabled, used_count, failed_count);
+        CREATE INDEX IF NOT EXISTS idx_card_pool_pick ON card_pool(enabled, status, used_count, failed_count);
     """)
     con.commit()

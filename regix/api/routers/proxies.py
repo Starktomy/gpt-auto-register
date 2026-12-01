@@ -24,22 +24,54 @@ class ProxyTestReq(BaseModel):
 
 @router.post("/api/proxy/test")
 def api_proxy_test(req: ProxyTestReq):
-    """并发测试代理连通性。复用真实注册流程的 create_http_session（含 socks5->socks5h
-    标准化、trust_env=False），保证「测试正常」== 「跑号能用」。返回 ok / 延迟 / 出口 IP。
+    """并发测试代理连通性，统一走 proxykit.check.check_proxy（验活 + 出口 IP + 国家 + ISP + 延迟）。
 
-    proxykit 按 HTTP 解析 `host:port` 和 `host:port:user:pass`；SOCKS5 需显式写 socks5://。
+    当调用方显式指定了自定义 test_url（非默认 ipify）时，走 create_http_session 探测自定义地址。
     """
     import time as _t
     from concurrent.futures import ThreadPoolExecutor
 
+    from proxykit import parse_proxy
+    from proxykit.check import check_proxy
+
     timeout = max(1, min(int(req.timeout or 8), 60))
     test_url = (req.test_url or "https://api.ipify.org?format=json").strip()
+    use_proxykit = test_url in {
+        "https://api.ipify.org?format=json",
+        "https://api.ipify.org",
+        "",
+    }
 
     proxies = [p.strip() for p in (req.proxies or []) if p and p.strip()]
     if not proxies:
         raise HTTPException(400, "proxies 不能为空")
 
     def _test_one(proxy: str):
+        if use_proxykit:
+            try:
+                cfg = parse_proxy(proxy)
+                if not cfg or not cfg.host:
+                    return {"ok": False, "latency_ms": 0, "error": "无效的代理地址"}
+                url = cfg.url
+                if cfg.scheme == "socks5":
+                    url = "socks5h://" + url.split("://", 1)[1]
+                r = check_proxy(url, timeout=float(timeout))
+                if not r.ok:
+                    return {
+                        "ok": False,
+                        "latency_ms": int(r.latency_ms or 0),
+                        "error": (r.error or "连接失败")[:140],
+                    }
+                return {
+                    "ok": True,
+                    "latency_ms": int(r.latency_ms or 0),
+                    "ip": r.exit_ip or "",
+                    "country": r.country_code or r.country or "",
+                    "isp": r.isp or "",
+                }
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "latency_ms": 0, "error": str(e)[:140]}
+
         t0 = _t.perf_counter()
         sess = None
         try:
@@ -69,6 +101,113 @@ def api_proxy_test(req: ProxyTestReq):
         for proxy, res in zip(proxies, ex.map(_test_one, proxies)):
             results[proxy] = res
     return {"ok": True, "results": results}
+
+
+class ProxyGenerateReq(BaseModel):
+    provider: str = Field("swiftproxy", description="proxykit 供应商 key")
+    country: str = Field("US", description="两位国家码或 global")
+    ttl: int = Field(30, description="sticky 会话分钟数")
+    count: int = Field(5, description="生成数量（1-50）")
+    sticky: bool = Field(True, description="True=sticky 固定会话 / False=轮换")
+    state_id: str = Field("", description="可选：州 ID")
+    city_id: str = Field("", description="可选：城市 ID")
+    template: str = Field("", description="可选：临时模板，留空则读取 proxykit 配置")
+    mode: str = Field("append", description="写入代理池模式：append / replace / preview")
+
+
+class ProxyStabilityReq(BaseModel):
+    proxy: str = Field(..., description="要探测稳定性的代理")
+    samples: int = Field(3, description="采样次数（2-5）")
+    timeout: int = Field(15, description="单次超时秒数")
+
+
+@router.get("/api/proxy/providers")
+def api_proxy_providers():
+    """列出 proxykit 已注册与已配置的代理供应商。"""
+    from proxykit.registry import all_providers, load_config
+
+    try:
+        configured = load_config()
+    except Exception:
+        configured = {}
+    return {"ok": True, "providers": all_providers(configured)}
+
+
+@router.post("/api/proxy/generate")
+def api_proxy_generate(req: ProxyGenerateReq):
+    """通过 proxykit 供应商按国家/TTL 生成代理，并可选直接导入后端代理池。"""
+    from proxykit.registry import resolve
+
+    count = max(1, min(int(req.count or 5), 50))
+    ttl = max(1, min(int(req.ttl or 30), 120))
+    country = (req.country or "US").strip().upper()
+    if country == "GLOBAL":
+        country = "global"
+    try:
+        prov = resolve(
+            (req.provider or "swiftproxy").strip().lower(),
+            template=(req.template or "").strip(),
+        )
+        specs = prov.generate(
+            country=country,
+            ttl=ttl,
+            count=count,
+            sticky=bool(req.sticky),
+            state_id=(req.state_id or "").strip() or None,
+            city_id=(req.city_id or "").strip() or None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"proxykit 生成失败: {exc}") from exc
+
+    urls = [s.url for s in specs if getattr(s, "url", "")]
+    mode = (req.mode or "append").strip().lower()
+    if mode in ("append", "replace") and urls:
+        db.replace_proxies(urls, mode=mode)
+        # 轮换代理自动标为 dynamic，sticky 标为 static
+        ptype = "static" if req.sticky else "dynamic"
+        for u in urls:
+            db.update_proxy(u, proxy_type=ptype)
+    return {
+        "ok": True,
+        "generated": len(urls),
+        "proxies": [s.to_dict(mask=True) for s in specs],
+        "items": db.list_proxies(),
+        "stats": db.proxy_pool_stats(),
+    }
+
+
+@router.post("/api/proxy/stability")
+def api_proxy_stability(req: ProxyStabilityReq):
+    """通过 proxykit 探测单条代理是 sticky 固定出口还是每请求轮换出口。"""
+    from proxykit import parse_proxy
+    from proxykit.check import probe_stability
+
+    raw = (req.proxy or "").strip()
+    if not raw:
+        raise HTTPException(400, "proxy 不能为空")
+    try:
+        cfg = parse_proxy(raw)
+        if not cfg or not cfg.host:
+            raise HTTPException(400, "无效的代理地址")
+        url = cfg.url
+        if cfg.scheme == "socks5":
+            url = "socks5h://" + url.split("://", 1)[1]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"无效的代理地址: {exc}") from exc
+
+    samples = max(2, min(int(req.samples or 3), 5))
+    timeout = max(3, min(int(req.timeout or 15), 45))
+    stable, summary, trail = probe_stability(url, samples=samples, timeout=float(timeout))
+    # 顺手根据探测结果建议类型（调用方可选是否应用）
+    return {
+        "ok": True,
+        "stable": bool(stable),
+        "suggested_type": "static" if stable else "dynamic",
+        "summary": summary,
+        "trail": [{"ip": ip, "error": err} for ip, err in trail],
+    }
 
 
 # ──────────────────────── 代理池管理 ────────────────────────
@@ -215,6 +354,19 @@ def api_proxy_pool_ipv6_test(req: ProxyIpv6TestReq):
             db.set_proxy_ipv6_status(proxy, "ok" if res.get("ipv6") else "fail")
     return {"ok": True, "results": results, "items": db.list_proxies(),
             "stats": db.proxy_pool_stats()}
+
+
+class ProxyPoolDeleteReq(BaseModel):
+    proxy: str = Field(..., description="要删除的代理原文")
+
+
+@router.post("/api/proxy/pool/delete")
+def api_proxy_pool_delete_body(req: ProxyPoolDeleteReq):
+    """按 JSON body 删除代理，避免 URL 路径中 `http://` 含斜杠在反代后 404。"""
+    ok = db.delete_proxy(req.proxy)
+    if not ok:
+        raise HTTPException(404, "代理不存在")
+    return {"ok": True, "items": db.list_proxies(), "stats": db.proxy_pool_stats()}
 
 
 @router.delete("/api/proxy/pool/{proxy:path}")

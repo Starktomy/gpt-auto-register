@@ -68,7 +68,7 @@ _ERROR_MESSAGES = {
     "checkout_session_expired": "该账号 checkout 持续 expired：{detail}",
     "payment_proxy_unavailable": "出口代理无法满足账单国家要求：{detail}",
     # ── payment_pages（cs_live）直付腿 ──
-    "billing_fields_missing": "{detail}",
+    "promo_code_invalid": "优惠码/链接格式无效：{detail}",
     "stripe_salts_unavailable": "Stripe 构建盐不可用：{detail}",
     "payment_pages_init_failed": "payment_pages 初始化失败（HTTP {http_status}）：{detail}",
     "payment_pages_confirm_failed": "payment_pages confirm 失败（HTTP {http_status}）：{detail}",
@@ -85,16 +85,18 @@ class PaymentPrepareReq(BaseModel):
 class PaymentLinkReq(BaseModel):
     email: str = Field(..., description="已注册账号的邮箱")
     plan: str = Field("plus", description="plus / team")
-    profile: str = Field("", description="支付区域预设 id，例如 paypal_de")
-    country: str = Field("", description="账单国家，优先于 profile")
+    link_type: str = Field("long", description="long=hosted长链(cs_live) / short=custom短链(oaics,支持Team1席降席)")
+    profile: str = Field("", description="支付区域预设 id，例如 paypal_de（显式传 country 时优先 country）")
+    country: str = Field("", description="账单国家，优先于 profile（支持 jinmo 94 国矩阵）")
     currency: str = Field("", description="账单币种，优先于 profile")
     locale: str = Field("", description="支付页语言标签")
     workspace_name: str = Field("", description="Team 工作区名称")
     interval: str = Field("month", description="Team 周期：month / year")
-    seats: int = Field(2, description="Team 席位数")
+    seats: int = Field(2, description="Team 席位数；short 模式下填 1 走 2→1 降席舞步")
     promo_code: str = Field("", description="自定义优惠码（手输）")
     promo_campaign_id: str = Field("", description="官方试用活动 id，例如 plus-1-month-free")
     proxy: str = Field("", description="代理；留空则用该号注册时的代理")
+    auto_proxy: bool = Field(False, description="是否用 proxykit 按结账国家自动匹配 sticky 出口代理")
 
 
 class CardPayReq(BaseModel):
@@ -195,25 +197,34 @@ def api_payment_prepare(req: PaymentPrepareReq):
 
 
 @router.get("/api/payment/profiles")
-def api_payment_profiles(proxy: str = ""):
-    """List the country/currency presets offered by the payment page.
+def api_payment_profiles(proxy: str = "", plan: str = "team", seats: int = 1, live: bool = True):
+    """List payment presets + jinmo 94-country regional pricing matrix.
 
-    Also reports the country the request would exit from: OpenAI rejects a
-    preset whose country differs from the exit IP's country. With proxykit
-    providers configured the card flow can generate a country-matched exit,
-    so their status is included too.
+    When ``live=true`` (default), synchronizes live prices from
+    ``https://aitools.jinmotech.com/api/price-reference`` (30-min cache) and
+    falls back transparently to the built-in 94-country matrix.
     """
-    from ...services.payment import detect_exit_country
-    from ...services.payment import billing_countries
+    from ...services.payment import (
+        billing_countries,
+        detect_exit_country,
+        fetch_jinmo_price_reference,
+    )
     from ...services.payment_proxy import provider_status
+
+    price_ref = (
+        fetch_jinmo_price_reference(plan=plan, seats=seats)
+        if live
+        else {"plan": plan, "source": "builtin_matrix", "rate_date": "", "rows": billing_countries()}
+    )
 
     return {
         "ok": True,
         "exit_country": detect_exit_country(proxy),
         "proxy_providers": provider_status(),
-        # 上游接受的全部账单国家（2026-12-01 实测 94 国矩阵）：
-        # 卡直付的 country/currency 不限于上面的精选预设。
-        "countries": billing_countries(),
+        "price_plan": price_ref.get("plan") or plan,
+        "price_source": price_ref.get("source") or "builtin_matrix",
+        "rate_date": price_ref.get("rate_date") or "",
+        "countries": price_ref.get("rows") or billing_countries(),
         "items": [
             {
                 "id": item.id,
@@ -230,7 +241,7 @@ def api_payment_profiles(proxy: str = ""):
 
 @router.post("/api/payment/link")
 def api_payment_link(req: PaymentLinkReq):
-    """Create a checkout session for one account and return its links."""
+    """Create a checkout session (long hosted or short custom) and return its links."""
     try:
         link = generate_payment_link_for_account(
             req.email,
@@ -245,6 +256,8 @@ def api_payment_link(req: PaymentLinkReq):
             promo_code=req.promo_code,
             promo_campaign_id=req.promo_campaign_id,
             proxy=req.proxy,
+            link_type=req.link_type,
+            auto_proxy=bool(req.auto_proxy),
         )
     except PaymentLinkError as exc:
         message = _ERROR_MESSAGES.get(exc.code, exc.code)
@@ -252,8 +265,9 @@ def api_payment_link(req: PaymentLinkReq):
             message = message.format(http_status=exc.http_status)
         if "{exit_country}" in message:
             message = message.format(exit_country=exc.exit_country or "未知")
+        if "{detail}" in message:
+            message = message.replace("{detail}", str(exc.detail or ""))
         logger.info("[payment] %s failed code=%s http=%s", req.email, exc.code, exc.http_status)
-        # 带上机读 code，前端据此决定要不要提示「重登换 Codex token」
         return JSONResponse(status_code=400, content={"detail": message, "code": exc.code})
     except Exception as exc:  # noqa: BLE001 - surface the failure to the UI
         logger.warning("[payment] %s unexpected error: %s", req.email, exc)

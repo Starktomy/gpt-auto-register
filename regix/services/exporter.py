@@ -629,7 +629,11 @@ def run_exports(cred: dict, *,
     # ─ 关键：先用 refresh_token 换 Codex 风格 access_token ─
     try:
         log("[exporter] 用 refresh_token 换新的 Codex access_token...", "info")
-        fresh = refresh_codex_token(cred.get("refresh_token", ""))
+        proxy_url = str(cred.get("proxy") or (cred.get("extra") or {}).get("proxy") or "").strip()
+        if proxy_url:
+            fresh = refresh_codex_token(cred.get("refresh_token", ""), proxy=proxy_url)
+        else:
+            fresh = refresh_codex_token(cred.get("refresh_token", ""))
         # ⚠️ refresh grant 会**轮换** refresh_token：旧 RT 当场作废。
         #    任何刷新方都必须立刻把新 token 落库（AGENTS.md 2.13 的口径，
         #    payment.py 那条链是这么做的；这里以前漏了 —— 导出一次，

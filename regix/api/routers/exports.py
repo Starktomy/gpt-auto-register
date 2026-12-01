@@ -303,22 +303,38 @@ class CheckPlusReq(BaseModel):
 
 @router.post("/api/registered/check_plus")
 def api_check_plus(req: CheckPlusReq):
-    """Query plan and Plus trial eligibility for registered accounts."""
+    """Query plan and Plus trial eligibility for registered accounts concurrently."""
+    from concurrent.futures import ThreadPoolExecutor
+
     from ...services.plan_check import check_registered_plan
 
-    results = {}
-    for email in dict.fromkeys(req.emails):
-        normalized = str(email or "").strip().lower()
-        if not normalized:
-            continue
+    normalized_emails = [
+        e for e in dict.fromkeys(str(x or "").strip().lower() for x in (req.emails or []))
+        if e
+    ]
+    if not normalized_emails:
+        return {"ok": True, "results": {}}
+
+    explicit_proxy = (req.proxy or "").strip()
+
+    def _check_one(normalized: str) -> tuple[str, dict]:
         # 没显式指定代理时，逐号用它**注册时**的出口 IP —— 账号在哪个 IP 上
         # 注册的，就还在哪个 IP 上检测，别让同一个号今天走 A 明天走 B。
         row = db.get_registered(normalized) or {}
         extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
-        effective_proxy = req.proxy.strip() or str(extra.get("proxy") or "").strip()
-        results[normalized] = check_registered_plan(
+        effective_proxy = explicit_proxy or str(extra.get("proxy") or "").strip()
+        return normalized, check_registered_plan(
             normalized,
             cred=row or None,
             proxy_url=effective_proxy,
         )
+
+    results: dict[str, dict] = {}
+    if len(normalized_emails) == 1:
+        k, v = _check_one(normalized_emails[0])
+        results[k] = v
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(normalized_emails))) as ex:
+            for k, v in ex.map(_check_one, normalized_emails):
+                results[k] = v
     return {"ok": True, "results": results}

@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { ElMessage } from 'element-plus'
 import { autoStart, autoPause, autoResume, autoStop } from '@/api/register'
+import { getErrorMessage } from '@/api/request'
 import { useFormStore, proxyText } from '@/stores/form'
 import { useProxyStore } from '@/stores/proxy'
 import { useRuntimeStore } from '@/stores/runtime'
@@ -18,11 +19,9 @@ const { count: proxyCount, stats: proxyStats } = storeToRefs(proxyStore)
 const runtime = useRuntimeStore()
 const { autoStatus } = storeToRefs(runtime)
 
-// 代理池和表单默认值都在后端。应用启动时 AdminLayout 已经拉过一次，
-// 这里再拉一次保证"直接进这个页面"也能拿到最新值。
 onActivated(() => {
-  proxyStore.load().catch(() => { /* 拉不到就空着 */ })
-  formStore.load().catch(() => { /* 用默认值 */ })
+  proxyStore.load().catch(() => {})
+  formStore.load().catch(() => {})
 })
 
 const st = computed(() => autoStatus.value.state || 'stopped')
@@ -42,26 +41,33 @@ const workers = computed(() => Array.isArray(autoStatus.value.workers) ? autoSta
 
 async function start() {
   try {
+    const rawCd = form.value.autoCoolDown
+    const coolDown = rawCd === '' || rawCd === null || rawCd === undefined ? 3 : Number(rawCd)
     await autoStart({
       proxy: proxyText(form.value),
       proxy_pool: proxyStore.text,
       concurrency: parseInt(form.value.autoConcurrency, 10) || 1,
-      otp_timeout: parseInt(form.value.otpTimeout, 10) || 10,
+      otp_timeout: parseInt(form.value.otpTimeout, 10) || 180,
       want_access_token: true,
       want_session_token: true,
       want_refresh_token: form.value.autoWantRefreshToken,
-      cool_down_seconds: parseFloat(form.value.autoCoolDown) || 0,
+      cool_down_seconds: Number.isFinite(coolDown) ? Math.max(0, coolDown) : 3,
       target_count: parseInt(form.value.autoTargetCount, 10) || 0,
-      // 批量默认绑 2FA（后端默认是 false，这个字段以前压根没传，
-      // 所以批量跑出来的号一个都没 2FA）。留开关是因为绑定不可逆。
       want_2fa: form.value.autoWant2fa,
     })
     ElMessage.success('自动跑号已启动')
-  } catch (e) { ElMessage.error('启动失败: ' + e.message) }
+  } catch (e) {
+    ElMessage.error('启动失败: ' + getErrorMessage(e))
+  }
 }
+
 async function call(fn, name) {
-  try { await fn(); ElMessage.success(name + ' 成功') }
-  catch (e) { ElMessage.error(name + ' 失败: ' + e.message) }
+  try {
+    await fn()
+    ElMessage.success(name + ' 成功')
+  } catch (e) {
+    ElMessage.error(name + ' 失败: ' + getErrorMessage(e))
+  }
 }
 </script>
 
@@ -111,7 +117,7 @@ async function call(fn, name) {
       </el-form-item>
 
       <el-form-item label="代理池">
-        <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
           <el-tag :type="proxyCount ? 'success' : 'info'" effect="light">
             当前 {{ proxyCount }} 个代理
           </el-tag>

@@ -1,33 +1,27 @@
 <script setup>
-/**
- * Remail 服务 —— Remail 订单管理。
- *
- * 「邮箱配置」页是填参数（Key / 项目 ID / 后缀 / 模式）；
- * 这一页是看订单：下了什么邮箱、什么类型、花了多少钱、能不能再收一次件。
- *
- * Remail 的长效（purchase）订单可以**重复收件** —— 注册超时、想查历史验证码
- * 时不用重新下单（重新下单要再花钱）。
- */
-import { computed, onActivated, ref } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   listMailOrders, createMailOrder, getOrderMails, getWallet,
   setOrderDisabled, deleteOrder, bulkDeleteOrders,
 } from '@/api/mail'
-import { fmtTime, copyText } from '@/api/request'
+import { fmtTime, copyText, getErrorMessage } from '@/api/request'
 
+const PAGE_SIZE = 50
 const orders = ref([])
+const total = ref(0)
+const page = ref(1)
 const wallet = ref({ balance: '-', enabled: true })
 const loading = ref(false)
 const creating = ref(false)
 const selected = ref([])
 
-// 手动下单表单
 const form = ref({ suffix: '', service_mode: 'purchase', supply_policy: 'private_first' })
 
 // 收件箱弹窗
 const mailsVisible = ref(false)
 const mailsLoading = ref(false)
+const activeOrder = ref(null)
 const mailsEmail = ref('')
 const mails = ref([])
 
@@ -36,9 +30,6 @@ const STAT = {
   paid: { type: 'success', text: '已支付' },
   active: { type: 'success', text: '生效中' },
   completed: { type: 'info', text: '已完成' },
-  // consumed = 短效（code）订单已消耗。
-  // 短效的 serviceToken 是一次性凭证，用完就失效（实测取件 401），
-  // 所以状态必须如实标成「已消耗」，而不是继续挂在「生效中」。
   consumed: { type: 'info', text: '已消耗' },
   refunded: { type: 'warning', text: '已退款' },
   failed: { type: 'danger', text: '失败' },
@@ -48,7 +39,6 @@ function statOf(s) {
   return STAT[s] || { type: 'info', text: s || '-' }
 }
 
-/** 邮箱类型（后缀）→ 可读说明 */
 function suffixText(row) {
   const s = row.suffix || ''
   if (!s) return '-'
@@ -67,10 +57,14 @@ function suffixText(row) {
 async function load() {
   loading.value = true
   try {
-    const data = await listMailOrders({ limit: 200 })
+    const data = await listMailOrders({
+      limit: PAGE_SIZE,
+      offset: (page.value - 1) * PAGE_SIZE,
+    })
     orders.value = data.items || []
+    total.value = data.total ?? orders.value.length
   } catch (e) {
-    ElMessage.error('加载订单失败: ' + e.message)
+    ElMessage.error('加载订单失败: ' + getErrorMessage(e))
   } finally {
     loading.value = false
   }
@@ -78,38 +72,41 @@ async function load() {
 
 async function loadWallet() {
   try {
-    const data = await getWallet()
-    wallet.value = data
-  } catch (e) {
+    wallet.value = await getWallet()
+  } catch (_) {
     wallet.value = { balance: '查询失败', enabled: true }
   }
 }
 
+watch(page, () => load())
 onActivated(() => { load(); loadWallet() })
 
 async function createOrder() {
   creating.value = true
   try {
-    const payload = {}
+    const payload = {
+      service_mode: form.value.service_mode,
+      supply_policy: form.value.supply_policy,
+    }
     if (form.value.suffix.trim()) payload.suffix = form.value.suffix.trim()
-    payload.service_mode = form.value.service_mode
-    payload.supply_policy = form.value.supply_policy
     const r = await createMailOrder(payload)
     ElMessage.success(`下单成功：${r.email}`)
+    page.value = 1
     load()
     loadWallet()
   } catch (e) {
-    ElMessage.error('下单失败: ' + e.message)
+    ElMessage.error('下单失败: ' + getErrorMessage(e))
   } finally {
     creating.value = false
   }
 }
 
-/** 取件 —— 长效订单可以反复收 */
 async function openMails(row) {
+  if (!row?.order_no) return
+  activeOrder.value = row
   mailsVisible.value = true
   mailsLoading.value = true
-  mailsEmail.value = row.email
+  mailsEmail.value = row.email || ''
   mails.value = []
   try {
     const data = await getOrderMails(row.order_no)
@@ -118,69 +115,68 @@ async function openMails(row) {
       ElMessage.info('这个订单目前还没有收到邮件')
     }
   } catch (e) {
-    ElMessage.error('取件失败: ' + e.message)
+    ElMessage.error('取件失败: ' + getErrorMessage(e))
   } finally {
     mailsLoading.value = false
   }
 }
 
-async function refreshMails(row) {
-  await openMails(row)
+async function refreshMails() {
+  if (!activeOrder.value) return
+  await openMails(activeOrder.value)
 }
 
-/** 启用 / 禁用订单。禁用后不再被自动复用，但仍可手动取件。 */
 async function toggleDisabled(row) {
   const next = !row.disabled
   try {
-    const data = await setOrderDisabled(row.order_no, next)
-    orders.value = data.items || orders.value
+    await setOrderDisabled(row.order_no, next)
     ElMessage.success(next
       ? `已禁用 ${row.email}，不会再被自动复用`
       : `已启用 ${row.email}`)
+    await load()
   } catch (e) {
-    ElMessage.error('操作失败: ' + e.message)
+    ElMessage.error('操作失败: ' + getErrorMessage(e))
   }
 }
 
-/** 删除本地订单记录 */
 async function removeOrder(row) {
   try {
     await ElMessageBox.confirm(
       `删除订单 ${row.order_no.slice(0, 16)}…（${row.email}）的本地记录？\n\n` +
-      `只删本地记录，不会去 Remail 退单或退款。\n` +
-      `删除后这个邮箱不会再被复用，也看不到它了。`,
-      '确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消' })
+      '只删本地记录，不会去 Remail 退单或退款。\n' +
+      '删除后这个邮箱不会再被复用，也看不到它了。',
+      '确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消', customClass: 'confirm-multiline' },
+    )
   } catch (_) { return }
   try {
-    const data = await deleteOrder(row.order_no)
-    orders.value = data.items || []
+    await deleteOrder(row.order_no)
     ElMessage.success('已删除')
+    await load()
   } catch (e) {
-    ElMessage.error('删除失败: ' + e.message)
+    ElMessage.error('删除失败: ' + getErrorMessage(e))
   }
 }
 
-/** 批量删除 */
 async function removeSelected() {
   const rows = selected.value
   if (!rows.length) { ElMessage.info('请先勾选订单'); return }
   try {
     await ElMessageBox.confirm(
-      `删除选中的 ${rows.length} 条订单本地记录？\n\n` +
-      `只删本地记录，不会去 Remail 退单或退款。`,
-      '确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消' })
+      `删除选中的 ${rows.length} 条订单本地记录？\n\n只删本地记录，不会去 Remail 退单或退款。`,
+      '确认', { type: 'warning', confirmButtonText: '确定', cancelButtonText: '取消', customClass: 'confirm-multiline' },
+    )
   } catch (_) { return }
   try {
     const data = await bulkDeleteOrders(rows.map((r) => r.order_no))
-    orders.value = data.items || []
     selected.value = []
     ElMessage.success(`已删除 ${data.deleted || 0} 条`)
+    await load()
   } catch (e) {
-    ElMessage.error('删除失败: ' + e.message)
+    ElMessage.error('删除失败: ' + getErrorMessage(e))
   }
 }
 
-const totalCount = computed(() => orders.value.length)
+const totalCount = computed(() => total.value)
 const linkedCount = computed(() => orders.value.filter((o) => o.used_email).length)
 const disabledCount = computed(() => orders.value.filter((o) => o.disabled).length)
 const reusableCount = computed(() => orders.value.filter((o) => o.reusable).length)
@@ -196,20 +192,18 @@ const reusableCount = computed(() => orders.value.filter((o) => o.reusable).leng
           <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px">
             <el-tag type="success" effect="light">余额 {{ wallet.balance }}</el-tag>
             <el-tag type="info" effect="light">共 {{ totalCount }} 单</el-tag>
-            <el-tag type="primary" effect="light">已关联账号 {{ linkedCount }}</el-tag>
+            <el-tag type="primary" effect="light">本页已关联 {{ linkedCount }}</el-tag>
           </div>
 
           <el-divider content-position="left">手动下一单</el-divider>
           <p class="hint">
-            正常注册会自动下单，这里是给「测试连通性」和「补单」用的。
-            每次下单都会扣费。
+            正常注册会自动下单，这里是给「测试连通性」和「补单」用的。每次下单都会扣费。
           </p>
           <el-form label-position="top">
             <el-form-item label="邮箱后缀">
               <el-input v-model="form.suffix" placeholder="留空用「邮箱配置」里的默认值" />
               <div class="hint" style="margin-top: 4px">
-                outlook = 微软白名单后缀随机；outlook.com = 精确匹配；
-                domain = 域名邮箱；gmail_variant = Gmail 变种
+                outlook = 微软白名单后缀随机；outlook.com = 精确匹配；domain = 域名邮箱；gmail_variant = Gmail 变种
               </div>
             </el-form-item>
             <el-form-item label="服务模式">
@@ -237,14 +231,16 @@ const reusableCount = computed(() => orders.value.filter((o) => o.reusable).leng
       <el-col :md="15" style="margin-bottom: 16px">
         <el-card shadow="never">
           <template #header>
-            <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px">
+            <div class="page-toolbar">
               <span class="section-title" style="margin: 0">订单列表（{{ totalCount }}）</span>
               <div style="display: flex; gap: 8px">
-                <el-button size="small" type="danger" plain
-                           :disabled="!selected.length" @click="removeSelected">
+                <el-button
+                  size="small" type="danger" plain
+                  :disabled="!selected.length" @click="removeSelected"
+                >
                   删除选中 ({{ selected.length }})
                 </el-button>
-                <el-button size="small" @click="load">刷新</el-button>
+                <el-button size="small" @click="load"><el-icon><Refresh /></el-icon>刷新</el-button>
               </div>
             </div>
           </template>
@@ -260,8 +256,10 @@ const reusableCount = computed(() => orders.value.filter((o) => o.reusable).leng
             title="长效（purchase）订单在没关联账号之前会被自动复用 —— 下次注册直接拿这个已付费的邮箱，不再重复下单扣费。禁用的订单不再被复用，但仍可手动收件。"
           />
 
-          <el-table :data="orders" size="small" stripe max-height="520"
-                    @selection-change="(rows) => selected = rows">
+          <el-table
+            v-loading="loading" :data="orders" size="small" stripe max-height="520"
+            @selection-change="(rows) => selected = rows"
+          >
             <el-table-column type="selection" width="42" />
             <el-table-column prop="order_no" label="订单号" min-width="130" show-overflow-tooltip>
               <template #default="{ row }"><span class="mono" style="font-size: 12px">{{ row.order_no }}</span></template>
@@ -276,10 +274,9 @@ const reusableCount = computed(() => orders.value.filter((o) => o.reusable).leng
                 <el-tag size="small" effect="plain" type="info">{{ suffixText(row) }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="模式" width="90">
+            <el-table-column label="模式" width="84">
               <template #default="{ row }">
-                <el-tag size="small" effect="light"
-                  :type="row.service_mode === 'purchase' ? 'success' : 'info'">
+                <el-tag size="small" effect="light" :type="row.service_mode === 'purchase' ? 'success' : 'info'">
                   {{ row.service_mode === 'purchase' ? '长效' : '短效' }}
                 </el-tag>
               </template>
@@ -289,12 +286,9 @@ const reusableCount = computed(() => orders.value.filter((o) => o.reusable).leng
                 <el-tag size="small" effect="light" :type="statOf(row.order_status).type">
                   {{ statOf(row.order_status).text }}
                 </el-tag>
-                <el-tag v-if="row.disabled" size="small" effect="plain" type="danger"
-                        style="margin-left: 4px">已禁用</el-tag>
-                <el-tag v-else-if="row.reusable" size="small" effect="plain" type="success"
-                        style="margin-left: 4px">可复用</el-tag>
-                <el-tag v-else-if="row.used_email" size="small" effect="plain" type="info"
-                        style="margin-left: 4px">已用</el-tag>
+                <el-tag v-if="row.disabled" size="small" effect="plain" type="danger" style="margin-left: 4px">已禁用</el-tag>
+                <el-tag v-else-if="row.reusable" size="small" effect="plain" type="success" style="margin-left: 4px">可复用</el-tag>
+                <el-tag v-else-if="row.used_email" size="small" effect="plain" type="info" style="margin-left: 4px">已用</el-tag>
               </template>
             </el-table-column>
             <el-table-column label="尝试" width="80" align="center">
@@ -326,10 +320,7 @@ const reusableCount = computed(() => orders.value.filter((o) => o.reusable).leng
             </el-table-column>
             <el-table-column label="启用" width="62" align="center">
               <template #default="{ row }">
-                <el-switch
-                  :model-value="!row.disabled"
-                  @change="toggleDisabled(row)"
-                />
+                <el-switch :model-value="!row.disabled" @change="toggleDisabled(row)" />
               </template>
             </el-table-column>
             <el-table-column label="操作" width="190" fixed="right">
@@ -343,21 +334,32 @@ const reusableCount = computed(() => orders.value.filter((o) => o.reusable).leng
               <el-empty description="还没有 Remail 订单。注册一个号或手动下一单就会出现。" :image-size="70" />
             </template>
           </el-table>
+
+          <div v-if="total > PAGE_SIZE" style="display: flex; justify-content: center; margin-top: 14px">
+            <el-pagination
+              v-model:current-page="page" :page-size="PAGE_SIZE" :total="total"
+              layout="prev, pager, next, total" background
+            />
+          </div>
         </el-card>
       </el-col>
     </el-row>
 
     <el-dialog v-model="mailsVisible" width="720px" top="8vh" :title="`收件箱 · ${mailsEmail}`">
       <div style="display: flex; justify-content: flex-end; margin-bottom: 10px">
-        <el-button size="small" @click="refreshMails()">重新拉取</el-button>
+        <el-button size="small" :loading="mailsLoading" @click="refreshMails">重新拉取</el-button>
       </div>
       <el-skeleton v-if="mailsLoading" :rows="4" animated />
       <el-table v-else :data="mails" size="small" stripe max-height="440">
         <el-table-column label="验证码" width="120">
           <template #default="{ row }">
-            <span v-if="row.verificationCode" class="mono" style="font-weight: 600; font-size: 15px">
+            <el-button
+              v-if="row.verificationCode" size="small" text type="primary" class="mono"
+              style="font-weight: 600; font-size: 15px"
+              @click="copyText(row.verificationCode)"
+            >
               {{ row.verificationCode }}
-            </span>
+            </el-button>
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>

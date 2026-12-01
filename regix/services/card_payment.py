@@ -38,10 +38,13 @@ from uuid import uuid4
 from regix.http.client import create_http_session
 from regix.services.payment import (
     DEFAULT_STRIPE_PK,
+    PLAN_NAME_MAP,
     PLAN_PLUS,
     PLAN_TEAM,
     _classify_checkout_error,
     checkout_headers,
+    normalize_plan,
+    normalize_promo_code,
     resolve_checkout_token,
 )
 from regix.services.payment_proxy import remember_payment_proxy
@@ -639,6 +642,7 @@ def build_update_one_seat_body(
     *,
     promo_code: str,
     processor_entity: str,
+    interval: str = "month",
 ) -> dict[str, Any]:
     """降席 update body（抓包形状）。promo_code 在 create 与 update 各带一次，
     promo_campaign 按抓包原样置 null —— 试用活动只在 create 时生效。"""
@@ -654,7 +658,7 @@ def build_update_one_seat_body(
             or processor_entity
         ),
         "plan_name": created_session.get("plan_name") or created.get("plan_name") or PLAN_TEAM,
-        "price_interval": "month",
+        "price_interval": "year" if str(interval or "").strip().lower() == "year" else "month",
         "seat_quantity": 1,
         "seat_quantities": [
             {"seat_type": "default", "quantity": 1},
@@ -755,9 +759,12 @@ def pay_with_card(
     if not token:
         raise CardPaymentError("access_token_missing")
 
-    plan_key = "team" if str(plan).strip().lower() == "team" else "plus"
-    plan_name = PLAN_TEAM if plan_key == "team" else PLAN_PLUS
-    promo = str(promo_code or "").strip()
+    plan_key = normalize_plan(plan)
+    plan_name = PLAN_NAME_MAP.get(plan_key, PLAN_PLUS)
+    try:
+        promo = normalize_promo_code(promo_code)
+    except Exception as exc:  # noqa: BLE001
+        raise CardPaymentError("promo_code_invalid", detail=str(exc)) from exc
     campaign = str(promo_campaign_id or "").strip()
     effective_proxy = str(proxy or "").strip()
     started = time.monotonic()
@@ -980,6 +987,7 @@ def pay_with_card(
                 )
             update_body = build_update_one_seat_body(
                 created, promo_code=promo, processor_entity=processor_entity,
+                interval=interval,
             )
             updated = _checkout_call(
                 session, "POST", f"{CHECKOUT_API}/update",

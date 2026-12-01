@@ -35,3 +35,7 @@ export const bulkDeleteOrders = (orderNos) =>
 
 // 查 Remail 余额
 export const getWallet = () => http.get('/api/mail/wallet')
+
+// 通过 mailkit 实时读取号池邮箱（Outlook / IMAP）的近期邮件与验证码
+export const getPoolMailboxMessages = (email, params = {}) =>
+  http.get(`/api/mail/pool/${encodeURIComponent(email)}/messages`, { params, timeout: 60000 })

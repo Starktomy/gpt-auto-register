@@ -10,6 +10,7 @@ import logging
 import os
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -20,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from .routers import (
     accounts,
     auto_loop,
+    cards,
     exports,
     mail,
     payment,
@@ -31,7 +33,25 @@ from .routers import (
 ROOT = Path(__file__).resolve().parents[2]
 STATIC_DIR = ROOT / "webui" / "static"
 
-app = FastAPI(title="Regix WebUI", docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        from ..storage import facade as db
+
+        released = db.release_stale_in_use(stale_seconds=1800)
+        if released > 0:
+            logging.getLogger("regix.api").info(
+                "[startup] released %s stale account claims", released
+            )
+    except Exception as exc:
+        logging.getLogger("regix.api").warning(
+            "[startup] release_stale failed: %s", exc
+        )
+    yield
+
+
+app = FastAPI(title="Regix WebUI", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 
 # Admin auth covers API, SSE, and static files. Basic Auth encodes but does not
@@ -107,6 +127,7 @@ app.include_router(sms.router)
 app.include_router(exports.router)
 app.include_router(auto_loop.router)
 app.include_router(payment.router)
+app.include_router(cards.router)
 
 
 # 首屏主要是那两坨 bundle（JS ~400KB / CSS ~358KB）。文本压缩比很高：
@@ -132,7 +153,7 @@ async def cache_headers(request: Request, call_next):
         response.headers["cache-control"] = "public, max-age=86400"
     elif path == "/" or path.endswith(".html"):
         response.headers["cache-control"] = "no-cache"
-    elif path.startswith("/api/") and path != "/api/auto/stream":
+    elif path.startswith("/api/") and not path.endswith("/stream"):
         response.headers.setdefault("cache-control", "no-store")
     return response
 
@@ -148,19 +169,3 @@ def root():
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-# Import side effects release stale claims and initialize logging only after the
-# storage facade is wired. Keeping it here avoids a hidden import-order contract.
-_released = 0
-try:
-    from ..storage import facade as db
-
-    _released = db.release_stale_in_use(stale_seconds=1800)
-    if _released > 0:
-        logging.getLogger("regix.api").info(
-            "[startup] released %s stale account claims", _released
-        )
-except Exception as exc:
-    logging.getLogger("regix.api").warning(
-        "[startup] release_stale failed: %s", exc
-    )

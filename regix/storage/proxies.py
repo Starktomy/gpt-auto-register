@@ -6,7 +6,7 @@ import random
 import time
 from typing import Optional
 
-from .database import _conn, _db, _lock
+from .database import _db, _lock
 
 
 # ──────────────────────── 代理池 ────────────────────────
@@ -65,14 +65,24 @@ def replace_proxies(proxies: list[str], *, mode: str = "replace") -> dict:
     with _lock, _db() as con:
         now = time.time()
         if mode == "replace":
-            # 删掉不在新列表里的
-            for i in range(0, len(cleaned), 500):
-                part = cleaned[i:i + 500]
-                placeholders = ",".join("?" for _ in part)
-                con.execute(
-                    f"DELETE FROM proxy_pool WHERE proxy NOT IN ({placeholders})",
-                    part,
-                )
+            # 删掉不在新列表里的；保留交集中已存在代理的状态和用量。
+            # 不能对 NOT IN 分片删除：分片 1 会删掉分片 2 里的保留项。
+            if not cleaned:
+                con.execute("DELETE FROM proxy_pool")
+            else:
+                existing = {
+                    str(r["proxy"])
+                    for r in con.execute("SELECT proxy FROM proxy_pool").fetchall()
+                }
+                keep = set(cleaned)
+                to_delete = list(existing - keep)
+                for i in range(0, len(to_delete), 500):
+                    part = to_delete[i:i + 500]
+                    placeholders = ",".join("?" for _ in part)
+                    con.execute(
+                        f"DELETE FROM proxy_pool WHERE proxy IN ({placeholders})",
+                        part,
+                    )
         # 新增（已存在的跳过，保留状态和用量）
         con.executemany(
             "INSERT OR IGNORE INTO proxy_pool(proxy, created_at) VALUES (?, ?)",
@@ -304,25 +314,24 @@ def mark_proxy_cf_blocked(proxy: str) -> dict:
     if not proxy:
         return {"cf_blocked": 0, "auto_disabled": False, "proxy_type": "static"}
     with _lock, _db() as con:
-        cur = con.execute(
+        con.execute(
             "UPDATE proxy_pool SET cf_blocked=cf_blocked+1 WHERE proxy=?", (proxy,)
         )
-        con.commit()
         row = con.execute(
             "SELECT cf_blocked, proxy_type FROM proxy_pool WHERE proxy=?", (proxy,)
         ).fetchone()
-    if not row:
-        return {"cf_blocked": 0, "auto_disabled": False, "proxy_type": "static"}
-    n = int(row["cf_blocked"] or 0)
-    ptype = str(row["proxy_type"] or "static")
-    auto_disabled = False
-    if ptype == "static" and n >= PROXY_CF_BLOCK_THRESHOLD:
-        with _lock, _db() as con:
+        if not row:
+            con.commit()
+            return {"cf_blocked": 0, "auto_disabled": False, "proxy_type": "static"}
+        n = int(row["cf_blocked"] or 0)
+        ptype = str(row["proxy_type"] or "static")
+        auto_disabled = False
+        if ptype == "static" and n >= PROXY_CF_BLOCK_THRESHOLD:
             con.execute(
                 "UPDATE proxy_pool SET enabled=0 WHERE proxy=? AND enabled=1", (proxy,)
             )
-            con.commit()
-        auto_disabled = True
+            auto_disabled = True
+        con.commit()
     return {"cf_blocked": n, "auto_disabled": auto_disabled, "proxy_type": ptype}
 
 
@@ -373,6 +382,3 @@ def proxy_pool_stats() -> dict:
         "disabled": sum(1 for i in items if i["status"] == "disabled"),
         "exhausted": sum(1 for i in items if i["status"] == "exhausted"),
     }
-
-
-# ──────────────────────── Remail 订单 ────────────────────────

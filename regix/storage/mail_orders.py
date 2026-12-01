@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from .database import _conn, _db, _lock, REMAIL_MAX_ATTEMPTS
+from .database import _db, _lock, REMAIL_MAX_ATTEMPTS
 
 
 def _remail_order_to_dict(row) -> dict:
@@ -83,6 +83,11 @@ def save_remail_order(d: dict) -> None:
         con.commit()
 
 
+def count_remail_orders() -> int:
+    with _db() as con:
+        return con.execute("SELECT COUNT(*) FROM remail_orders").fetchone()[0]
+
+
 def list_remail_orders(limit: int = 200, offset: int = 0) -> list[dict]:
     with _db() as con:
         cur = con.execute(
@@ -120,10 +125,10 @@ def link_remail_order(order_no: str, email: str) -> bool:
             "UPDATE remail_orders SET used_email=? WHERE order_no=?",
             (str(email or "").strip().lower(), order_no),
         )
-        con.commit()
         rc = cur.rowcount > 0
-    if rc:
-        _consume_short_lived_order(order_no)
+        if rc:
+            _consume_short_lived_order_on(con, order_no)
+        con.commit()
     return rc
 
 
@@ -284,57 +289,68 @@ def claim_reusable_remail_order(
     return claimed
 
 
-def mark_remail_order_attempt(order_no: str, ok: bool, error: str = "") -> bool:
+def mark_remail_order_attempt(
+    order_no: str, ok: bool, error: str = "", *, increment: bool = True
+) -> bool:
     """记录一次注册尝试的结果。
 
-    失败 → attempt_count +1（超过上限就不再被复用，避免死循环用一个坏邮箱）
-    成功 → 由 registrar 走 link_remail_order 关联账号，不再计数
+    increment=True（默认）：attempt_count +1（兼容直接调用方与单测）。
+    increment=False：仅补写 last_error 并消耗短效订单（用于下单/claim 时已经计数过的路径，
+    避免同一轮注册被重复扣两次配额）。
     """
     order_no = str(order_no or "").strip()
     if not order_no:
         return False
     with _lock, _db() as con:
         if ok:
-            cur = con.execute(
-                "UPDATE remail_orders SET attempt_count=COALESCE(attempt_count,0)+1, "
-                "last_error=NULL WHERE order_no=?",
-                (order_no,),
-            )
+            if increment:
+                cur = con.execute(
+                    "UPDATE remail_orders SET attempt_count=COALESCE(attempt_count,0)+1, "
+                    "last_error=NULL WHERE order_no=?",
+                    (order_no,),
+                )
+            else:
+                cur = con.execute(
+                    "UPDATE remail_orders SET last_error=NULL WHERE order_no=?",
+                    (order_no,),
+                )
         else:
-            cur = con.execute(
-                "UPDATE remail_orders SET attempt_count=COALESCE(attempt_count,0)+1, "
-                "last_error=? WHERE order_no=?",
-                (str(error or "")[:200], order_no),
-            )
-        con.commit()
+            if increment:
+                cur = con.execute(
+                    "UPDATE remail_orders SET attempt_count=COALESCE(attempt_count,0)+1, "
+                    "last_error=? WHERE order_no=?",
+                    (str(error or "")[:200], order_no),
+                )
+            else:
+                cur = con.execute(
+                    "UPDATE remail_orders SET last_error=? WHERE order_no=?",
+                    (str(error or "")[:200], order_no),
+                )
         rc = cur.rowcount > 0
-
-    # 短效订单进入终态 → 状态置为「已消耗」
-    # ⚠️ 只在短效（code）订单上做。长效（purchase）能重复收件，
-    #    它的 active 是**真实状态**，不能改成 consumed。
-    if rc:
-        _consume_short_lived_order(order_no)
+        if rc:
+            _consume_short_lived_order_on(con, order_no)
+        con.commit()
     return rc
 
 
-def _consume_short_lived_order(order_no: str) -> bool:
-    """短效（code）订单用尽后，把状态置为 consumed（已消耗）。
+def _consume_short_lived_order_on(con, order_no: str) -> bool:
+    cur = con.execute(
+        "UPDATE remail_orders SET order_status='consumed' "
+        "WHERE order_no=? AND service_mode='code' "
+        "AND (order_status IS NULL OR order_status NOT IN ('consumed','refunded'))",
+        (order_no,),
+    )
+    return cur.rowcount > 0
 
-    背景：短效订单的 serviceToken 是**一次性凭证**，实测取件返回
-    `401 Credential is invalid or expired` —— 凭证早已失效，
-    但订单状态还写着 'active'，是**假状态**（主人反馈过这个现象）。
-    """
+
+def _consume_short_lived_order(order_no: str) -> bool:
+    """短效（code）订单用尽后，把状态置为 consumed（已消耗）。"""
     order_no = str(order_no or "").strip()
     if not order_no:
         return False
     with _lock, _db() as con:
-        cur = con.execute(
-            "UPDATE remail_orders SET order_status='consumed' "
-            "WHERE order_no=? AND service_mode='code' "
-            "AND (order_status IS NULL OR order_status NOT IN ('consumed','refunded'))",
-            (order_no,),
-        )
+        ok = _consume_short_lived_order_on(con, order_no)
         con.commit()
-        return cur.rowcount > 0
+        return ok
 
 

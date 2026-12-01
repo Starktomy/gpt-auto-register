@@ -43,9 +43,15 @@ def api_import(req: ImportReq):
 
 
 @router.get("/api/accounts")
-def api_accounts(status: str = "", limit: int = 50, offset: int = 0, kind: str = ""):
-    items = db.list_accounts(status=status, limit=limit, offset=offset, kind=kind)
-    total = db.count_accounts(status=status, kind=kind)
+def api_accounts(
+    status: str = "", limit: int = 50, offset: int = 0, kind: str = "", search: str = ""
+):
+    limit = max(1, min(int(limit or 50), 500))
+    offset = max(0, int(offset or 0))
+    items = db.list_accounts(
+        status=status, limit=limit, offset=offset, kind=kind, search=search
+    )
+    total = db.count_accounts(status=status, kind=kind, search=search)
     return {
         "ok": True,
         "items": items,

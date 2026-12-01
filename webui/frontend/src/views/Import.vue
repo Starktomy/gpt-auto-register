@@ -1,15 +1,9 @@
 <script setup>
-// 导入邮箱号池。
-//
-// 来源下拉、格式提示、placeholder 全部来自后端 provider 声明，
-// 加一种邮箱这里不用改。
-//
-// 校验策略是"全对才写"：只要有一行不合法，后端返 422 并列出每一行的
-// 行号和原因，一个号都不会写进库 —— 免得导进去一半对不上账。
-import { computed, onActivated, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { importAccounts } from '@/api/accounts'
 import { getMailProviders } from '@/api/settings'
+import { getErrorMessage } from '@/api/request'
 import { useStatsStore } from '@/stores/stats'
 import { useRuntimeStore } from '@/stores/runtime'
 
@@ -21,7 +15,7 @@ const kind = ref('')
 const text = ref('')
 const loading = ref(false)
 const result = ref('')
-const errors = ref([])      // [{ line, error }]
+const errors = ref([])
 
 const current = computed(
   () => providers.value.find((p) => p.kind === kind.value) || null,
@@ -33,22 +27,19 @@ const lineCount = computed(
 
 async function loadProviders() {
   try {
-    // pooled_only：只列能导号的，CF 这种自己造地址的没号可导
     const r = await getMailProviders(true)
     providers.value = r.providers || []
-    // 默认选当前正在用的；它要是不支持导入就退回第一个
-    const cur = r.current
-    kind.value = providers.value.some((p) => p.kind === cur)
-      ? cur
-      : (providers.value[0]?.kind || '')
+    if (!kind.value || !providers.value.some((p) => p.kind === kind.value)) {
+      const cur = r.current
+      kind.value = providers.value.some((p) => p.kind === cur)
+        ? cur
+        : (providers.value[0]?.kind || '')
+    }
   } catch (e) {
-    ElMessage.error(e.message)
+    ElMessage.error(getErrorMessage(e))
   }
 }
 
-// 页面在 keep-alive 里，首次挂载和每次切回来都要拉一次 ——
-// 否则主人在「邮箱配置」加了新来源，切过来下拉框还是旧的
-onMounted(loadProviders)
 onActivated(loadProviders)
 
 async function doImport() {
@@ -71,14 +62,14 @@ async function doImport() {
     statsStore.refresh()
     runtime.bumpData()
   } catch (e) {
-    // 422 带逐行详情；其他错误只有一句话
     if (e.status === 422 && e.data?.errors?.length) {
       errors.value = e.data.errors
       result.value = `有 ${e.data.errors.length} 行不合法，已全部拒绝，一个都没导入`
       ElMessage.error('导入被拒绝，请修正后重试')
     } else {
-      result.value = '导入失败: ' + e.message
-      ElMessage.error(e.message)
+      const msg = getErrorMessage(e)
+      result.value = '导入失败: ' + msg
+      ElMessage.error(msg)
     }
   } finally {
     loading.value = false
@@ -95,21 +86,23 @@ async function doImport() {
 
       <el-form label-position="top" style="margin-bottom: 4px">
         <el-form-item label="邮箱来源">
-          <el-select v-model="kind" style="width: 260px" placeholder="请选择">
-            <el-option
-              v-for="p in providers"
-              :key="p.kind"
-              :label="p.display_name"
-              :value="p.kind"
-            />
-          </el-select>
-          <span class="hint" style="margin-left: 12px">
-            必须选对 —— 不同邮箱都是 {{ current?.line_segments || 4 }} 段格式，光看内容分不出来
-          </span>
+          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+            <el-select v-model="kind" style="width: 260px" placeholder="请选择">
+              <el-option
+                v-for="p in providers"
+                :key="p.kind"
+                :label="p.display_name"
+                :value="p.kind"
+              />
+            </el-select>
+            <span class="hint">
+              必须选对 —— 不同邮箱都是 {{ current?.line_segments || 4 }} 段格式，光看内容分不出来
+            </span>
+          </div>
         </el-form-item>
       </el-form>
 
-      <p class="hint" v-if="current">
+      <p v-if="current" class="hint">
         每行一个，{{ current.line_segments }} 段（用 <code>----</code> 分隔）：<br />
         <code>{{ current.import_hint || '' }}</code>
       </p>
@@ -122,13 +115,12 @@ async function doImport() {
         :placeholder="current?.import_placeholder || ''"
       />
 
-      <div style="margin-top: 12px; display: flex; align-items: center; gap: 12px">
+      <div style="margin-top: 12px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
         <el-button type="primary" :loading="loading" @click="doImport">导入</el-button>
-        <span class="hint" v-if="lineCount">待导入 {{ lineCount }} 行</span>
+        <span v-if="lineCount" class="hint">待导入 {{ lineCount }} 行</span>
         <span class="hint">{{ result }}</span>
       </div>
 
-      <!-- 逐行错误：告诉主人第几行错在哪，而不是笼统一句"导入失败" -->
       <el-alert
         v-if="errors.length"
         type="error"

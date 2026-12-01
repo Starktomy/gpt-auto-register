@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useThemeStore } from '@/stores/theme'
@@ -7,6 +7,7 @@ import { useStatsStore } from '@/stores/stats'
 import { useRuntimeStore } from '@/stores/runtime'
 import { useFormStore } from '@/stores/form'
 import { useProxyStore } from '@/stores/proxy'
+import StatusDot from '@/components/StatusDot.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -16,10 +17,11 @@ const runtime = useRuntimeStore()
 const formStore = useFormStore()
 const proxyStore = useProxyStore()
 const { stats } = storeToRefs(statsStore)
-const { banner } = storeToRefs(runtime)
+const { banner, sseState } = storeToRefs(runtime)
 
 const collapse = ref(false)
-const adDismissed = ref(false)
+const mobileDrawer = ref(false)
+const isMobile = ref(false)
 
 const GROUP_ORDER = ['概览', '注册', '数据', '配置']
 const groups = computed(() => {
@@ -54,23 +56,52 @@ const statPills = computed(() => [
   { label: '失败', value: stats.value.failed, type: 'danger' },
 ])
 
+const sseMeta = computed(() => {
+  if (sseState.value === 'connected') return { type: 'success', text: '实时已连' }
+  if (sseState.value === 'reconnecting') return { type: 'danger', text: '断线重连中' }
+  return { type: 'warning', text: '连接中' }
+})
+
+function updateViewport() {
+  isMobile.value = window.innerWidth < 768
+  if (!isMobile.value) mobileDrawer.value = false
+}
+
+function toggleNav() {
+  if (isMobile.value) mobileDrawer.value = !mobileDrawer.value
+  else collapse.value = !collapse.value
+}
+
+function onMenuSelect() {
+  if (isMobile.value) mobileDrawer.value = false
+}
+
 onMounted(async () => {
-  // 主题 / 表单默认值 / 代理池全部在后端 SQLite 里（原来散在各页面的
-  // localStorage），应用启动时统一拉一次。哪个失败都只是少一份偏好，
-  // 不该把整个界面卡住 —— 所以各自 catch 掉。
-  try { await theme.load() } catch (_) { theme.apply() }
-  try { await formStore.load() } catch (_) { /* 用默认值 */ }
-  try { await proxyStore.load() } catch (_) { /* 代理池拿不到就空着 */ }
+  updateViewport()
+  window.addEventListener('resize', updateViewport)
+  // theme.load() 内部会拉取一次 prefs，后续 formStore.load() 自动复用同一份缓存
+  await Promise.allSettled([
+    theme.load(),
+    formStore.load(),
+    proxyStore.load(),
+  ])
   statsStore.startPolling()
   runtime.connectAutoStream()
 })
+
+onUnmounted(() => {
+  window.removeEventListener('resize', updateViewport)
+  statsStore.stopPolling()
+  runtime.disconnectAll()
+})
 </script>
+
 <template>
   <el-container class="admin">
-    <el-aside :width="collapse ? '64px' : '220px'" class="sidebar">
+    <el-aside v-if="!isMobile" :width="collapse ? '64px' : '220px'" class="sidebar">
       <div class="brand" :class="{ mini: collapse }">
         <span class="logo"><el-icon :size="18"><Platform /></el-icon></span>
-        <span v-if="!collapse" class="brand-name">Outlook Register</span>
+        <span v-if="!collapse" class="brand-name">Regix</span>
       </div>
       <el-scrollbar>
         <el-menu :default-active="activeMenu" router :collapse="collapse" class="side-menu">
@@ -84,68 +115,79 @@ onMounted(async () => {
       </el-scrollbar>
     </el-aside>
 
-    <el-container>
-      <el-header class="topbar">
+    <el-drawer
+      v-model="mobileDrawer"
+      direction="ltr"
+      size="230px"
+      :with-header="false"
+      class="mobile-nav-drawer"
+    >
+      <div class="brand">
+        <span class="logo"><el-icon :size="18"><Platform /></el-icon></span>
+        <span class="brand-name">Regix</span>
+      </div>
+      <el-scrollbar style="height: calc(100vh - 56px)">
+        <el-menu :default-active="activeMenu" router class="side-menu" @select="onMenuSelect">
+          <el-menu-item-group v-for="grp in groups" :key="grp.name" :title="grp.name">
+            <el-menu-item v-for="r in grp.items" :key="r.path" :index="r.path">
+              <el-icon><component :is="r.meta.icon" /></el-icon>
+              <template #title>{{ r.meta.title }}</template>
+            </el-menu-item>
+          </el-menu-item-group>
+        </el-menu>
+      </el-scrollbar>
+    </el-drawer>
+
+    <el-container class="main-shell">
+      <el-header class="topbar" height="56px">
         <div class="left">
-          <el-button text @click="collapse = !collapse">
-            <el-icon :size="18"><Fold v-if="!collapse" /><Expand v-else /></el-icon>
+          <el-button text @click="toggleNav" aria-label="切换导航栏">
+            <el-icon :size="18">
+              <Menu v-if="isMobile" />
+              <Fold v-else-if="!collapse" />
+              <Expand v-else />
+            </el-icon>
           </el-button>
           <el-breadcrumb separator="/">
             <el-breadcrumb-item v-for="c in crumb" :key="c">{{ c }}</el-breadcrumb-item>
           </el-breadcrumb>
         </div>
+
         <div class="right">
           <el-select
-            v-model="search" filterable clearable placeholder="搜索功能"
+            v-model="search" filterable clearable placeholder="快速跳转…"
             size="small" class="search-box" @change="onSearch"
           >
             <el-option v-for="o in menuOptions" :key="o.value" :label="o.label" :value="o.value" />
           </el-select>
+
           <div class="pills">
             <el-tag v-for="p in statPills" :key="p.label" :type="p.type" size="small" effect="plain">
               {{ p.label }} <b>{{ p.value }}</b>
             </el-tag>
           </div>
-          <el-tooltip :content="theme.dark ? '浅色模式' : '深色模式'">
+
+          <StatusDot :type="sseMeta.type" :text="sseMeta.text" class="sse-pill" />
+
+          <el-tooltip :content="theme.dark ? '切换到浅色模式' : '切换到深色模式'">
             <el-button circle text @click="theme.toggle">
               <el-icon :size="18"><Moon v-if="!theme.dark" /><Sunny v-else /></el-icon>
             </el-button>
           </el-tooltip>
-          <el-dropdown>
-            <span class="avatar">
-              <el-avatar :size="28" class="avatar-img"><el-icon><User /></el-icon></el-avatar>
-              <span class="avatar-name">管理员</span>
-              <el-icon :size="12"><ArrowDown /></el-icon>
-            </span>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item @click="theme.toggle">
-                  {{ theme.dark ? '浅色模式' : '深色模式' }}
-                </el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
         </div>
       </el-header>
 
       <el-main class="content">
-        <div v-if="!adDismissed" class="ad-banner">
-          <div class="ad-content">
-            <el-icon :size="16" style="color: #e6a23c; flex-shrink: 0"><Bell /></el-icon>
-            <span>交流QQ群：<b>259844673</b></span>
-            <span class="ad-sep">|</span>
-            <span>推荐服务器：<a href="http://www.ransuyun.com" target="_blank" rel="noopener">燃速云</a></span>
-          </div>
-          <el-button text size="small" class="ad-close" @click="adDismissed = true">
-            <el-icon :size="14"><Close /></el-icon>
-          </el-button>
-        </div>
         <el-alert
-          v-if="banner" :title="banner" type="error" show-icon
-          class="circuit-banner" @close="runtime.dismissBanner"
+          v-if="banner"
+          :title="banner"
+          type="error"
+          show-icon
+          class="circuit-banner"
+          @close="runtime.dismissBanner"
         />
         <router-view v-slot="{ Component }">
-          <keep-alive>
+          <keep-alive :max="8">
             <component :is="Component" />
           </keep-alive>
         </router-view>
@@ -155,13 +197,21 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.admin { height: 100vh; }
+.admin {
+  height: 100vh;
+  overflow: hidden;
+}
+.main-shell {
+  min-width: 0;
+  height: 100vh;
+  overflow: hidden;
+}
 .sidebar {
   background: var(--app-sidebar-bg);
   border-right: 1px solid var(--app-border);
   display: flex;
   flex-direction: column;
-  transition: width 0.2s;
+  transition: width 0.2s ease;
 }
 .brand {
   height: 56px;
@@ -170,7 +220,8 @@ onMounted(async () => {
   gap: 10px;
   padding: 0 18px;
   font-size: 16px;
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: 0.2px;
   color: var(--app-title);
   border-bottom: 1px solid var(--app-border);
   white-space: nowrap;
@@ -179,7 +230,7 @@ onMounted(async () => {
 .brand .logo {
   width: 30px;
   height: 30px;
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--brand);
   color: #fff;
   display: flex;
@@ -187,8 +238,14 @@ onMounted(async () => {
   justify-content: center;
   flex-shrink: 0;
 }
-.brand.mini { justify-content: center; padding: 0; }
-.side-menu { border-right: none; }
+.brand.mini {
+  justify-content: center;
+  padding: 0;
+}
+.side-menu {
+  border-right: none;
+  background: transparent;
+}
 .topbar {
   display: flex;
   align-items: center;
@@ -196,50 +253,51 @@ onMounted(async () => {
   background: var(--app-header-bg);
   border-bottom: 1px solid var(--app-border);
   padding: 0 16px;
+  gap: 12px;
 }
-.topbar .left { display: flex; align-items: center; gap: 12px; }
-.topbar .right { display: flex; align-items: center; gap: 14px; }
-.search-box { width: 180px; }
-.pills { display: flex; gap: 6px; }
-.pills b { color: inherit; }
-.avatar { display: flex; align-items: center; gap: 6px; cursor: pointer; outline: none; }
-.avatar-img { background: var(--el-fill-color-darker); color: var(--el-text-color-regular); }
-.avatar-name { font-size: 13px; color: var(--el-text-color-regular); }
-.content { background: var(--app-content-bg); padding: 16px; }
-.circuit-banner { margin-bottom: 14px; }
-.ad-banner {
+.topbar .left {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 8px 14px;
+  gap: 10px;
+  min-width: 0;
+}
+.topbar .right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+.search-box {
+  width: 170px;
+}
+.pills {
+  display: flex;
+  gap: 6px;
+}
+.pills b {
+  color: inherit;
+}
+.content {
+  background: var(--app-content-bg);
+  padding: 16px;
+  overflow-y: auto;
+}
+.circuit-banner {
   margin-bottom: 14px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, #fff7e6 0%, #fff1d6 100%);
-  border: 1px solid #ffd88a;
-  font-size: 13px;
-  color: #6b5900;
 }
-:root.dark .ad-banner {
-  background: linear-gradient(135deg, #2a2517 0%, #302818 100%);
-  border-color: #5c4a1e;
-  color: #d4b96a;
+
+@media (max-width: 1100px) {
+  .pills { display: none; }
 }
-.ad-content {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.ad-content a {
-  color: var(--brand);
-  text-decoration: none;
-  font-weight: 600;
-}
-.ad-content a:hover { text-decoration: underline; }
-.ad-sep { color: #c0a050; margin: 0 2px; }
-.ad-close { flex-shrink: 0; color: #a08040; }
 @media (max-width: 768px) {
-  .pills, .search-box, .avatar-name { display: none; }
+  .search-box, .sse-pill { display: none; }
+  .content { padding: 10px; }
 }
 </style>
 
+<style>
+.mobile-nav-drawer .el-drawer__body {
+  padding: 0;
+  background: var(--app-sidebar-bg);
+}
+</style>

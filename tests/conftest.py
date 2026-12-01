@@ -23,6 +23,7 @@ def clean_db():
     db.init_db()
     con = db._conn()
     for table in (
+        "card_pool",
         "remail_orders",
         "proxy_pool",
         "runs",

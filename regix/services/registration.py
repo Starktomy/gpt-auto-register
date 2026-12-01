@@ -37,7 +37,7 @@ _lock = threading.Lock()
 
 def _put_queue(q: "queue.Queue", item) -> None:
     """入队；满了丢最旧的腾位置（宁可日志流缺头，不能把内存吃穿）。"""
-    while True:
+    for _ in range(8):
         try:
             q.put_nowait(item)
             return
@@ -45,7 +45,12 @@ def _put_queue(q: "queue.Queue", item) -> None:
             try:
                 q.get_nowait()
             except queue.Empty:
-                return
+                continue
+    # 极端并发竞争兜底：再试一次非阻塞入队，尽量不丢 None 结束哨兵
+    try:
+        q.put_nowait(item)
+    except queue.Full:
+        pass
 
 # 当前线程正在跑哪个 run。
 # ⚠️ 为什么需要这个：QueueLogHandler 是挂在 **root logger** 上的，而 root logger
@@ -255,6 +260,8 @@ def _do_register(
         root_logger.setLevel(logging.INFO)
 
     email = account["email"]
+    mail = None
+    flow = None
     # 提前读取，避免在 try 块前异常时 except 引用未定义
     mail_source = db.get_setting("mail_source", "outlook")
     # 要不要操作号池（mark_done / mark_failed / release）由 provider 声明的
@@ -650,12 +657,14 @@ def _do_register(
                 db.proxy_used(_p, ok=False)   # 只记失败次数
 
         # Remail：记一下这次失败原因。
-        # attempt_count 在 provider 取邮箱时已经加过了，这里只补失败原因，
-        # 方便在「邮箱服务」页看出这个邮箱为什么反复失败（是超时还是 409）。
-        _order_no = str(getattr(mail, "_order_no", "") or "").strip()
+        # attempt_count 在 provider 取邮箱时已经加过了，这里只补失败原因（increment=False），
+        # 避免同一轮注册被重复扣两次配额。
+        _order_no = str(getattr(mail, "_order_no", "") or "").strip() if mail is not None else ""
         if _order_no:
             try:
-                db.mark_remail_order_attempt(_order_no, ok=False, error=err[:200])
+                db.mark_remail_order_attempt(
+                    _order_no, ok=False, error=err[:200], increment=False
+                )
                 logging.getLogger("registrar").warning(
                     f"[register] Remail 订单 {_order_no[:16]} 本次注册失败: {err[:120]}"
                 )
@@ -668,6 +677,15 @@ def _do_register(
         _emit_status(run_id, "error", {"message": err, "category": category})
 
     finally:
+        # 释放 AuthFlow 底层 HTTP 会话，避免长跑 auto_loop 泄漏 curl_cffi 连接池。
+        if flow is not None:
+            try:
+                sess = getattr(flow, "session", None)
+                close = getattr(sess, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
         # env 覆盖现在只挂在 AuthFlow 实例上，随实例一起回收，无需还原。
         # 关闭 handler
         try:

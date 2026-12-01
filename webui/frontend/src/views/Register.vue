@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { ElMessage } from 'element-plus'
 import { startRegister, getRegistered } from '@/api/register'
-import { copyText } from '@/api/request'
+import { copyText, getErrorMessage } from '@/api/request'
 import { useFormStore, proxyText } from '@/stores/form'
 import { useProxyStore } from '@/stores/proxy'
 import { useRuntimeStore } from '@/stores/runtime'
@@ -14,24 +14,17 @@ const route = useRoute()
 const formStore = useFormStore()
 const { form } = storeToRefs(formStore)
 const proxyStore = useProxyStore()
-// 下拉选项带上用量（已用 12/50 / 已满 / 已停用），
-// 让主人一眼看出哪个代理还能用、哪个快满了。
 const { list: proxyList } = storeToRefs(proxyStore)
 const runtime = useRuntimeStore()
 const { runningSingle, lastRunResult } = storeToRefs(runtime)
 
 const starting = ref(false)
 const regEmail = ref('')
-// 2FA 默认开（主人要求每个号都绑）。绑定不可逆，所以留开关。
-// 放在 form store（后端持久化）而不是组件局部 ref —— 组件是
-// keep-alive 的，切页不丢，但刷新页面会重建，关了就白关。
 
-// 代理池和表单默认值都在后端。应用启动时 AdminLayout 已经拉过一次，
-// 这里再拉一次保证"直接进这个页面"（刷新后 keep-alive 不触发）也能拿到最新值。
 onActivated(() => {
   if (route.query.email) regEmail.value = String(route.query.email)
-  proxyStore.load().catch(() => { /* 拉不到就空着，不打断注册 */ })
-  formStore.load().catch(() => { /* 拉不到就用默认值 */ })
+  proxyStore.load().catch(() => {})
+  formStore.load().catch(() => {})
 })
 
 async function run() {
@@ -42,17 +35,18 @@ async function run() {
     const r = await startRegister({
       email: regEmail.value.trim() || null,
       proxy: proxyText(form.value),
-      otp_timeout: parseInt(form.value.otpTimeout, 10) || 10,
+      otp_timeout: parseInt(form.value.otpTimeout, 10) || 180,
       want_access_token: true,
       want_session_token: true,
       want_refresh_token: form.value.wantRefreshToken,
       want_2fa: form.value.want2fa,
     })
     runtime.addLog(`[client] 启动注册 run_id=${r.run_id} email=${r.email}`, 'evt')
-    runtime.streamRun(r.run_id)
+    runtime.streamRun(r.run_id, { source: 'single' })
   } catch (e) {
-    ElMessage.error(e.message)
-    lastRunResult.value = { error: e.message }
+    const msg = getErrorMessage(e)
+    ElMessage.error(msg)
+    lastRunResult.value = { error: msg }
   } finally {
     starting.value = false
   }
@@ -65,7 +59,7 @@ async function copyField(email, field) {
     if (!val) { ElMessage.warning(`${field} 为空`); return }
     await copyText(val)
   } catch (e) {
-    ElMessage.error('加载凭证失败: ' + e.message)
+    ElMessage.error('加载凭证失败: ' + getErrorMessage(e))
   }
 }
 </script>
@@ -140,9 +134,9 @@ async function copyField(email, field) {
             <div v-else class="cred-line hint">该号未设置密码（服务端未走密码注册流程）</div>
             <div v-if="lastRunResult.totp_secret" class="cred-line">
               <span class="cred-label">2FA</span><code class="cred-val">{{ lastRunResult.totp_secret }}</code>
-              <span class="hint" style="margin-left: 6px">仅此一次！务必复制录入验证器</span>
+              <span class="hint">仅此一次！务必复制录入验证器</span>
             </div>
-            <div style="margin-top: 8px">
+            <div style="margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap">
               <el-button size="small" @click="copyText(lastRunResult.email)">复制邮箱</el-button>
               <template v-if="lastRunResult.password">
                 <el-button size="small" type="primary" @click="copyText(lastRunResult.password)">复制密码</el-button>
@@ -150,10 +144,14 @@ async function copyField(email, field) {
                   复制 邮箱----密码
                 </el-button>
               </template>
-              <el-button v-if="lastRunResult.access_token_len > 0" size="small"
-                         @click="copyField(lastRunResult.email, 'access_token')">复制 access_token</el-button>
-              <el-button v-if="lastRunResult.totp_secret" size="small" type="warning"
-                         @click="copyText(lastRunResult.totp_secret)">复制 2FA secret</el-button>
+              <el-button
+                v-if="lastRunResult.access_token_len > 0" size="small"
+                @click="copyField(lastRunResult.email, 'access_token')"
+              >复制 access_token</el-button>
+              <el-button
+                v-if="lastRunResult.totp_secret" size="small" type="warning"
+                @click="copyText(lastRunResult.totp_secret)"
+              >复制 2FA secret</el-button>
             </div>
           </el-alert>
           <el-alert

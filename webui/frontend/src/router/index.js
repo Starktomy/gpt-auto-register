@@ -3,7 +3,6 @@ import NProgress from 'nprogress'
 
 NProgress.configure({ showSpinner: false, trickleSpeed: 120, minimum: 0.15 })
 
-// hash 路由：不依赖后端做 SPA 回退，FastAPI / 未来 Gin 都零配置可用。
 const routes = [
   {
     path: '/',
@@ -36,14 +35,18 @@ const routes = [
     meta: { title: '代理池', icon: 'Connection', group: '注册' },
   },
   {
+    path: '/cards',
+    name: 'cards',
+    component: () => import('@/views/CardPool.vue'),
+    meta: { title: '卡库支付', icon: 'CreditCard', group: '注册' },
+  },
+  {
     path: '/pool',
     name: 'pool',
     component: () => import('@/views/Pool.vue'),
     meta: { title: '邮箱列表', icon: 'Files', group: '数据' },
   },
   {
-    // Remail 订单管理：看下了什么邮箱、什么类型、能不能重复收件。
-    // 和「邮箱配置」（/settings/mail）分工：那边填参数，这边看订单。
     path: '/mails',
     name: 'mails',
     component: () => import('@/views/MailService.vue'),
@@ -79,6 +82,10 @@ const routes = [
     component: () => import('@/views/ExportConfig.vue'),
     meta: { title: '自动导出', icon: 'Share', group: '配置' },
   },
+  {
+    path: '/:pathMatch(.*)*',
+    redirect: '/',
+  },
 ]
 
 const router = createRouter({
@@ -86,14 +93,19 @@ const router = createRouter({
   routes,
 })
 
-// 路由切换顶部进度条
-router.beforeEach((to, from, next) => {
+router.beforeEach((to, _from, next) => {
   NProgress.start()
-  if (to.meta?.title) document.title = `${to.meta.title} · Outlook Register`
+  if (to.meta?.title) document.title = `${to.meta.title} · Regix`
   next()
 })
+
 router.afterEach(() => {
   NProgress.done()
+})
+
+router.onError((err) => {
+  NProgress.done()
+  console.error('[Router Error]', err)
 })
 
 export default router

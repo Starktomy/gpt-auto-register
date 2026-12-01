@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from .database import _conn, _db, _lock
+from .database import _db, _lock
 
 
 # ──────────────────────── 运行记录 ────────────────────────
@@ -35,9 +35,40 @@ def get_run(run_id: str) -> dict | None:
         return dict(row) if row else None
 
 
-def list_runs(limit: int = 50) -> list[dict]:
+def count_runs(status: str = "", search: str = "") -> int:
+    sql = "SELECT COUNT(*) FROM runs"
+    where, args = [], []
+    st = (status or "").strip().lower()
+    if st:
+        where.append("status=?")
+        args.append(st)
+    q = (search or "").strip().lower()
+    if q:
+        where.append("(lower(email) LIKE ? OR lower(run_id) LIKE ?)")
+        args.extend([f"%{q}%", f"%{q}%"])
+    if where:
+        sql += " WHERE " + " AND ".join(where)
     with _db() as con:
-        cur = con.execute(
-            "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?", (limit,),
-        )
+        return con.execute(sql, args).fetchone()[0]
+
+
+def list_runs(
+    limit: int = 50, offset: int = 0, status: str = "", search: str = ""
+) -> list[dict]:
+    sql = "SELECT * FROM runs"
+    where, args = [], []
+    st = (status or "").strip().lower()
+    if st:
+        where.append("status=?")
+        args.append(st)
+    q = (search or "").strip().lower()
+    if q:
+        where.append("(lower(email) LIKE ? OR lower(run_id) LIKE ?)")
+        args.extend([f"%{q}%", f"%{q}%"])
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY started_at DESC LIMIT ? OFFSET ?"
+    args.extend([limit, offset])
+    with _db() as con:
+        cur = con.execute(sql, args)
         return [dict(r) for r in cur.fetchall()]

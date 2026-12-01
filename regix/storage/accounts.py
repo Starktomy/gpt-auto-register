@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from .database import _conn, _db, _lock
+from .database import _db, _lock
 
 
 # ──────────────────────── outlook 号池 ────────────────────────
@@ -76,7 +76,7 @@ def import_accounts(text: str, kind: str = "") -> dict:
     return {"parsed": len(rows), "inserted": inserted, "updated": updated, "skipped": skipped}
 
 
-def count_accounts(status: str = "", kind: str = "") -> int:
+def count_accounts(status: str = "", kind: str = "", search: str = "") -> int:
     sql = "SELECT COUNT(*) FROM outlook_accounts"
     where, args = [], []
     if status:
@@ -85,6 +85,10 @@ def count_accounts(status: str = "", kind: str = "") -> int:
     if kind:
         where.append("kind=?")
         args.append(kind.strip().lower())
+    q = (search or "").strip().lower()
+    if q:
+        where.append("lower(email) LIKE ?")
+        args.append(f"%{q}%")
     if where:
         sql += " WHERE " + " AND ".join(where)
     with _db() as con:
@@ -92,7 +96,7 @@ def count_accounts(status: str = "", kind: str = "") -> int:
 
 
 def list_accounts(
-    status: str = "", limit: int = 50, offset: int = 0, kind: str = ""
+    status: str = "", limit: int = 50, offset: int = 0, kind: str = "", search: str = ""
 ) -> list[dict]:
     sql = "SELECT * FROM outlook_accounts"
     where, args = [], []
@@ -102,6 +106,10 @@ def list_accounts(
     if kind:
         where.append("kind=?")
         args.append(kind.strip().lower())
+    q = (search or "").strip().lower()
+    if q:
+        where.append("lower(email) LIKE ?")
+        args.append(f"%{q}%")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY imported_at DESC LIMIT ? OFFSET ?"

@@ -152,14 +152,56 @@ def _safe_get(q):
 
 
 @router.get("/api/runs")
-def api_runs(limit: int = 50):
-    return {"ok": True, "items": db.list_runs(limit=limit)}
+def api_runs(limit: int = 50, offset: int = 0, status: str = "", search: str = ""):
+    limit = max(1, min(int(limit or 50), 200))
+    offset = max(0, int(offset or 0))
+    items = db.list_runs(limit=limit, offset=offset, status=status, search=search)
+    total = db.count_runs(status=status, search=search)
+    return {"ok": True, "items": items, "total": total}
+
+
+@router.get("/api/runs/{run_id}/log")
+def api_run_log(run_id: str, tail: int = 500):
+    """读取历史运行记录的日志文件尾部，方便在「运行记录」页直接排错。"""
+    from pathlib import Path
+
+    row = db.get_run(run_id)
+    if not row:
+        raise HTTPException(404, "run not found")
+    log_path_raw = str(row.get("log_path") or "").strip()
+    if not log_path_raw:
+        return {"ok": True, "run_id": run_id, "lines": [], "truncated": False}
+    log_path = Path(log_path_raw).resolve()
+    log_root = registrar.LOG_DIR.resolve()
+    if log_root != log_path and log_root not in log_path.parents:
+        raise HTTPException(403, "invalid log path")
+    if not log_path.is_file():
+        return {"ok": True, "run_id": run_id, "lines": [], "truncated": False}
+    max_lines = max(1, min(int(tail or 500), 5000))
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    all_lines = text.splitlines()
+    truncated = len(all_lines) > max_lines
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "email": row.get("email") or "",
+        "status": row.get("status") or "",
+        "lines": all_lines[-max_lines:] if truncated else all_lines,
+        "total_lines": len(all_lines),
+        "truncated": truncated,
+    }
 
 
 @router.get("/api/registered")
-def api_registered(limit: int = 20, offset: int = 0, filter: str = "all"):
-    items = db.list_registered(limit=limit, offset=offset, filter_rt=filter)
-    total = db.count_registered(filter_rt=filter)
+def api_registered(
+    limit: int = 20, offset: int = 0, filter: str = "all", search: str = ""
+):
+    limit = max(1, min(int(limit or 20), 500))
+    offset = max(0, int(offset or 0))
+    items = db.list_registered(
+        limit=limit, offset=offset, filter_rt=filter, search=search
+    )
+    total = db.count_registered(filter_rt=filter, search=search)
     return {"ok": True, "items": items, "total": total}
 
 

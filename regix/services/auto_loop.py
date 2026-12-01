@@ -103,7 +103,8 @@ class AutoLoopController:
             # 表为空时回落到前端传来的 proxy_pool 文本（每行一个）。
             pool_text = self._options.get("proxy_pool") or ""
             self._proxy_pool = _parse_proxy_pool(pool_text)
-            self._backend_proxy_pool = bool(db.list_proxies())
+            backend_proxies = db.list_proxies()
+            self._backend_proxy_pool = bool(backend_proxies)
             if self._backend_proxy_pool:
                 # 后端池是权威来源 —— 前端传来的文本只作兜底
                 self._proxy_pool = []
@@ -114,12 +115,13 @@ class AutoLoopController:
                 target=self._manage_loop, daemon=True, name="auto-loop-manage"
             )
             self._manage_thread.start()
+            proxy_pool_size = len(backend_proxies) if self._backend_proxy_pool else len(self._proxy_pool)
         self._broadcast("state", self._snapshot())
         return {
             "ok": True,
             "state": self._state,
             "concurrency": self._concurrency,
-            "proxy_pool_size": len(self._proxy_pool),
+            "proxy_pool_size": proxy_pool_size,
             "target_count": self._target_count,
         }
 
@@ -175,7 +177,15 @@ class AutoLoopController:
 
     def _snapshot(self) -> dict:
         with self._lock:
-            stats = db.stats()
+            backend_pool = self._backend_proxy_pool
+            proxy_pool_len = len(self._proxy_pool)
+            state = self._state
+            started_at = self._started_at
+            registered_ok = self._registered_ok
+            registered_fail = self._registered_fail
+            target_count = self._target_count
+            concurrency = self._concurrency
+            last_message = self._last_message
             workers_info = [
                 {
                     "id": wid,
@@ -186,23 +196,29 @@ class AutoLoopController:
                 }
                 for wid, info in sorted(self._worker_status.items())
             ]
-            return {
-                "state": self._state,
-                "started_at": self._started_at,
-                "elapsed": (time.time() - self._started_at) if self._started_at else 0,
-                "registered_ok": self._registered_ok,
-                "registered_fail": self._registered_fail,
-                "target_count": self._target_count,
-                "remaining": (
-                    max(0, self._target_count - self._registered_ok)
-                    if self._target_count else None
-                ),
-                "concurrency": self._concurrency,
-                "proxy_pool_size": len(self._proxy_pool),
-                "workers": workers_info,
-                "last_message": self._last_message,
-                "pool_stats": stats,
-            }
+        # 数据库 I/O 放在锁外，避免 SQLite 忙时拖慢 worker 状态锁。
+        stats = db.stats()
+        if backend_pool:
+            proxy_pool_size = db.proxy_pool_stats().get("total", 0)
+        else:
+            proxy_pool_size = proxy_pool_len
+        return {
+            "state": state,
+            "started_at": started_at,
+            "elapsed": (time.time() - started_at) if started_at else 0,
+            "registered_ok": registered_ok,
+            "registered_fail": registered_fail,
+            "target_count": target_count,
+            "remaining": (
+                max(0, target_count - registered_ok)
+                if target_count else None
+            ),
+            "concurrency": concurrency,
+            "proxy_pool_size": proxy_pool_size,
+            "workers": workers_info,
+            "last_message": last_message,
+            "pool_stats": stats,
+        }
 
     def _broadcast(self, kind: str, data):
         with self._lock:
@@ -303,15 +319,19 @@ class AutoLoopController:
         try:
             workers = []
             for wid in range(self._concurrency):
+                if self._stop_event.is_set():
+                    break
                 t = threading.Thread(
                     target=self._worker_loop, args=(wid,),
                     daemon=True, name=f"auto-loop-worker-{wid}",
                 )
                 t.start()
                 workers.append(t)
-                # 每个 worker 之间错开 1s 启动，避免同时打 OpenAI
-                time.sleep(1.0)
-            self._workers = workers
+                # 每个 worker 之间错开 1s 启动，避免同时打 OpenAI；支持 stop 立刻打断
+                if self._stop_event.wait(1.0):
+                    break
+            with self._lock:
+                self._workers = workers
             # 等所有 worker 退出
             for t in workers:
                 t.join()
@@ -378,10 +398,15 @@ class AutoLoopController:
 
             # claim 下一个号。要不要走号池由 provider 的 pooled 决定，
             # 非池化的（CF 这类自己造地址的）用虚拟占位。
+            def _release_reserved_proxy() -> None:
+                if proxy and self._backend_proxy_pool:
+                    db.proxy_release(proxy)
+
             mail_source = db.get_setting("mail_source", "outlook")
             try:
                 pooled = get_provider_class(mail_source).pooled
             except MailProviderError as e:
+                _release_reserved_proxy()
                 logger.error(f"[worker-{worker_id}] {e}，停止")
                 self._set_message(str(e))
                 return
@@ -395,6 +420,7 @@ class AutoLoopController:
                     "relay_url": "", "kind": mail_source,
                 }
             if not account:
+                _release_reserved_proxy()
                 idle_round += 1
                 if idle_round == 1:
                     self._set_message(
@@ -422,6 +448,7 @@ class AutoLoopController:
                 run_id = registrar.start_registration(account, run_options)
             except Exception as e:
                 logger.exception(f"[worker-{worker_id}] 启动注册失败: {e}")
+                _release_reserved_proxy()
                 if pooled:
                     db.release_unused(account["email"])
                 time.sleep(2)
@@ -450,7 +477,8 @@ class AutoLoopController:
             # 失败**不占用配额**（只累加 failed_count），符合"失败不计入上限"。
             # ⚠️ pick_proxy() 选中时已经**预占**了一格，所以失败要先把预占还回去，
             #    否则失败的号也会白占一个名额。
-            if not ok and proxy and self._backend_proxy_pool:
+            #    category == "aborted" 表示用户手动停止，后台线程仍在跑，不在这里误判失败。
+            if not ok and category != "aborted" and proxy and self._backend_proxy_pool:
                 db.proxy_release(proxy)
                 db.proxy_used(proxy, ok=False)
                 # ⚠️ CF 拦截的处置与普通失败**完全不同**：
@@ -475,7 +503,8 @@ class AutoLoopController:
 
             with self._lock:
                 self._worker_status.pop(worker_id, None)
-            self._record_finish(ok, category)
+            if category != "aborted":
+                self._record_finish(ok, category)
             self._broadcast("state", self._snapshot())
             self._broadcast("run_finished", {
                 "worker_id": worker_id,
@@ -489,7 +518,8 @@ class AutoLoopController:
             # ⚠️ 必须随机化：固定间隔是服务端能直接观察的批量特征
             #    （PERFORMANCE.md 候选 4）。默认 3s → 每次在 2.5~4.5s 之间抖动；
             #    用户显式填 0 = 关闭冷却，尊重原值不抖。
-            cool_down = float(self._options.get("cool_down_seconds") or 3)
+            raw_cd = self._options.get("cool_down_seconds")
+            cool_down = 3.0 if raw_cd is None or raw_cd == "" else float(raw_cd)
             if cool_down > 0:
                 wait_for = random.uniform(
                     max(0.1, cool_down - 0.5), cool_down + 1.5
@@ -501,16 +531,11 @@ class AutoLoopController:
                     time.sleep(0.1)
 
     def _wait_run_finish(self, run_id: str, timeout: int = 1800) -> tuple[bool, str]:
-        """轮询 runs 表，等 run 跑完。
-
-        走 facade 的 get_run（内部连接即开即关）；这里每秒轮询一次，
-        旧实现每轮裸开一个 sqlite 连接且从不关闭 —— 一次 30 分钟超时等待
-        就是 1800 个泄漏的连接。
-        """
+        """轮询 runs 表，等 run 跑完。"""
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self._stop_event.is_set():
-                return False, ""
+                return False, "aborted"
             row = db.get_run(run_id)
             if row:
                 st = row["status"]

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -53,13 +54,35 @@ STRIPE_API_VERSION = (
 )
 CANCEL_URL = "https://chatgpt.com/#pricing"
 
+PLAN_GO = "chatgptgoplan"
 PLAN_PLUS = "chatgptplusplan"
+PLAN_PRO_LITE = "chatgptproliteplan"
+PLAN_PRO = "chatgptproplan"
+PLAN_PRO_MAX = "chatgptpromaxplan"
 PLAN_TEAM = "chatgptteamplan"
+
+PLAN_NAME_MAP: dict[str, str] = {
+    "go": PLAN_GO,
+    "plus": PLAN_PLUS,
+    "pro_lite": PLAN_PRO_LITE,
+    "pro": PLAN_PRO,
+    "pro_max": PLAN_PRO_MAX,
+    "team": PLAN_TEAM,
+}
+
+# jinmo v61 首月免费活动限制地区（KR/JP/DE 不支持首月免费）
+FREE_TRIAL_UNSUPPORTED_COUNTRIES = frozenset({"KR", "JP", "DE"})
+
+# 2026-12-01 实测自 aitools.jinmotech.com /api/price-reference（v61 live）
+_JINMO_PRICE_REF_URL = "https://aitools.jinmotech.com/api/price-reference"
+_PRICE_REF_TTL = 1800.0  # 30 分钟缓存
+_price_ref_cache: dict[str, tuple[float, dict]] = {}
+_price_ref_lock = threading.Lock()
 
 # 2026-12-01 实测自 aitools.jinmotech.com /api/price-reference（官方上游
 # 的 Team 月付矩阵）：OpenAI checkout 接受的 billing_details.country 远多
-# 于上面的精选预设 —— 卡直付/链接生成时这些国家全部合法。
-# 行结构: (国家, 币种, 每席月价[最小货币单位], 税是否含在价内)
+# 于精选预设 —— 链接模式与卡直付都可直接使用这套 94 国矩阵。
+# 行结构: (国家, 币种, 每席月价[主货币单位，如 USD 25、EGP 1150、JPY 3850], 税是否含在价内)
 BILLING_COUNTRY_MATRIX: tuple[tuple[str, str, float, bool], ...] = (
     ("EG", "EGP", 1150, False), ("PH", "PHP", 1450, False), ("TH", "THB", 780, False),
     ("TZ", "TZS", 64800, False), ("NG", "NGN", 33600, False), ("ZA", "ZAR", 400, False),
@@ -95,18 +118,170 @@ BILLING_COUNTRY_MATRIX: tuple[tuple[str, str, float, bool], ...] = (
     ("TN", "USD", 25, False),
 )
 
+# 国家中文名（同步自 jinmo /api/countries 证据）
+_BILLING_COUNTRY_NAMES_CN: dict[str, str] = {
+    "EG": "埃及", "PH": "菲律宾", "TH": "泰国", "TZ": "坦桑尼亚", "NG": "尼日利亚",
+    "ZA": "南非", "SE": "瑞典", "GB": "英国", "CA": "加拿大", "US": "美国",
+    "SG": "新加坡", "FR": "法国", "CI": "科特迪瓦", "ET": "埃塞俄比亚", "GH": "加纳",
+    "KE": "肯尼亚", "MU": "毛里求斯", "UG": "乌干达", "IN": "印度", "ID": "印度尼西亚",
+    "VN": "越南", "MY": "马来西亚", "PK": "巴基斯坦", "JP": "日本", "KR": "韩国",
+    "TW": "中国台湾", "KZ": "哈萨克斯坦", "AU": "澳大利亚", "NZ": "新西兰", "DE": "德国",
+    "IT": "意大利", "ES": "西班牙", "NL": "荷兰", "IE": "爱尔兰", "AT": "奥地利",
+    "BE": "比利时", "PT": "葡萄牙", "FI": "芬兰", "GR": "希腊", "HR": "克罗地亚",
+    "EE": "爱沙尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "SK": "斯洛伐克", "SI": "斯洛文尼亚",
+    "LT": "立陶宛", "LV": "拉脱维亚", "LU": "卢森堡", "CY": "塞浦路斯", "MT": "马耳他",
+    "IS": "冰岛", "ME": "黑山", "NO": "挪威", "DK": "丹麦", "CH": "瑞士",
+    "PL": "波兰", "CZ": "捷克", "RO": "罗马尼亚", "HU": "匈牙利", "AE": "阿联酋",
+    "SA": "沙特阿拉伯", "QA": "卡塔尔", "IL": "以色列", "BR": "巴西", "MX": "墨西哥",
+    "CL": "智利", "CO": "哥伦比亚", "PE": "秘鲁", "TR": "土耳其", "AR": "阿根廷",
+    "UA": "乌克兰", "GE": "格鲁吉亚", "AM": "亚美尼亚", "AZ": "阿塞拜疆", "UZ": "乌兹别克斯坦",
+    "KW": "科威特", "BH": "巴林", "OM": "阿曼", "JO": "约旦", "BD": "孟加拉国",
+    "KH": "柬埔寨", "LK": "斯里兰卡", "NP": "尼泊尔", "MM": "缅甸", "LA": "老挝",
+    "MN": "蒙古", "UY": "乌拉圭", "EC": "厄瓜多尔", "CR": "哥斯达黎加", "PA": "巴拿马",
+    "SR": "苏里南", "MA": "摩洛哥", "DZ": "阿尔及利亚", "TN": "突尼斯",
+}
+
 
 def billing_countries() -> list[dict]:
-    """上游接受的全部账单国家（country/currency/每席月价/含税标志）。"""
+    """上游接受的全部账单国家（country/name/currency/每席月价/含税标志）。"""
     return [
         {
             "country": country,
+            "name": _BILLING_COUNTRY_NAMES_CN.get(country, country),
             "currency": currency,
             "unit_amount": unit,
             "tax_inclusive": tax_in,
         }
         for country, currency, unit, tax_in in BILLING_COUNTRY_MATRIX
     ]
+
+
+def fetch_jinmo_price_reference(
+    plan: str = "team",
+    *,
+    seats: int = 1,
+    timeout_seconds: float = 8.0,
+    force: bool = False,
+) -> dict:
+    """实时同步 aitools.jinmotech.com/api/price-reference（30 分钟缓存），失败回落本地 94 国矩阵。"""
+    plan_key = normalize_plan(plan)
+    cache_key = f"{plan_key}:{max(1, int(seats or 1))}"
+    now = time.monotonic()
+    if not force:
+        with _price_ref_lock:
+            cached = _price_ref_cache.get(cache_key)
+            if cached and now - cached[0] < _PRICE_REF_TTL:
+                return dict(cached[1])
+
+    fallback_rows = [
+        {
+            "country": c,
+            "name": _BILLING_COUNTRY_NAMES_CN.get(c, c),
+            "currency": cur,
+            "unit_amount": unit,
+            "unit_usd": None,
+            "unit_cny": None,
+            "tax_inclusive": tax_in,
+            "free_trial_unsupported": c in FREE_TRIAL_UNSUPPORTED_COUNTRIES,
+        }
+        for c, cur, unit, tax_in in BILLING_COUNTRY_MATRIX
+    ]
+
+    session = None
+    try:
+        session = create_http_session(proxy=None, impersonate="chrome110")
+        url = (
+            f"{_JINMO_PRICE_REF_URL}?seats={max(1, int(seats or 1))}"
+            f"&plan={quote(plan_key, safe='')}"
+        )
+        resp = session.get(url, timeout=timeout_seconds)
+        if 200 <= int(resp.status_code) < 300:
+            raw = json.loads(bytes(resp.content or b"").decode("utf-8", "ignore"))
+            rows_in = raw.get("rows") if isinstance(raw, dict) else None
+            if isinstance(rows_in, list) and rows_in:
+                rows_out = []
+                for item in rows_in:
+                    if not isinstance(item, dict):
+                        continue
+                    code = str(item.get("country") or "").strip().upper()
+                    cur = str(item.get("currency") or "").strip().upper()
+                    if not code or not cur:
+                        continue
+                    rows_out.append({
+                        "country": code,
+                        "name": _BILLING_COUNTRY_NAMES_CN.get(code, code),
+                        "currency": cur,
+                        "unit_amount": item.get("unitAmount"),
+                        "unit_usd": item.get("unitUsd"),
+                        "unit_cny": item.get("unitCny"),
+                        "tax_inclusive": str(item.get("taxTreatment") or "").lower() == "inclusive",
+                        "free_trial_unsupported": code in FREE_TRIAL_UNSUPPORTED_COUNTRIES,
+                    })
+                if rows_out:
+                    # 按折合美元价从低到高排序（与 jinmo 保持一致）
+                    rows_out.sort(
+                        key=lambda r: (
+                            r["unit_usd"] is None,
+                            float(r["unit_usd"]) if r["unit_usd"] is not None else 1e9,
+                        )
+                    )
+                    result = {
+                        "plan": plan_key,
+                        "source": "jinmo_live",
+                        "rate_date": str(raw.get("rateDate") or ""),
+                        "rows": rows_out,
+                    }
+                    with _price_ref_lock:
+                        _price_ref_cache[cache_key] = (now, result)
+                    return dict(result)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[payment] jinmo price-reference fallback (%s): %s", plan_key, exc)
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    return {
+        "plan": plan_key,
+        "source": "builtin_matrix",
+        "rate_date": "",
+        "rows": fallback_rows,
+    }
+
+
+def normalize_promo_code(raw_value: str) -> str:
+    """对齐 jinmo normalizePromoCode：支持直接填优惠码，或粘贴 chatgpt.com/p/xxx、?promoCode=xxx 链接。"""
+    raw = str(raw_value or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if lower.startswith(("http://", "https://", "//", "chatgpt.com/", "www.chatgpt.com/")):
+        candidate = (
+            f"https://{raw}"
+            if lower.startswith(("chatgpt.com/", "www.chatgpt.com/"))
+            else (f"https:{raw}" if raw.startswith("//") else raw)
+        )
+        parts = urlsplit(candidate)
+        host = (parts.hostname or "").lower()
+        if host not in {"chatgpt.com", "www.chatgpt.com"}:
+            raise PaymentLinkError("promo_code_invalid", detail="优惠链接必须使用 chatgpt.com 官方域名")
+        from urllib.parse import parse_qs, unquote
+
+        qs = parse_qs(parts.query)
+        for k, vals in qs.items():
+            if k.lower() == "promocode" and vals:
+                code = vals[0].strip().rstrip(" ,，.。;；、!！")
+                if code:
+                    return code
+        m = re.match(r"^/p/([^/]+)/?$", parts.path or "")
+        if m:
+            code = unquote(m.group(1)).strip().rstrip(" ,，.。;；、!！")
+            if code:
+                return code
+        raise PaymentLinkError("promo_code_invalid", detail="优惠链接中缺少 /p/ 路径或 promoCode 参数")
+    return raw
 
 _STRIPE_HOST = "checkout.stripe.com"
 _OPENAI_HOST = "pay.openai.com"
@@ -117,7 +292,9 @@ _OPENAI_HOST = "pay.openai.com"
 # the UI warn before the request instead of after the failure.
 _EXIT_COUNTRY_URL = "https://ipinfo.io/json"
 _EXIT_COUNTRY_TTL = 600.0
+_EXIT_COUNTRY_FAIL_TTL = 30.0
 _exit_country_cache: dict[str, tuple[float, str]] = {}
+_exit_country_lock = threading.Lock()
 
 _SESSION_ID_RE = re.compile(r"(cs_(?:live|test)_[A-Za-z0-9]+)")
 _ENTITY_RE = re.compile(r"/checkout/([^/]+)/cs_(?:live|test)_")
@@ -207,6 +384,10 @@ class PaymentLink:
     elapsed_ms: int = 0
     warnings: list[str] = field(default_factory=list)
 
+    link_type: str = "long"  # "long" (hosted cs_live_) | "short" (custom oaics_ 1-seat)
+    amount_due: int | None = None
+    business_minimum_seats: int | None = None
+
     def to_dict(self) -> dict:
         return {
             "url": self.url,
@@ -221,6 +402,9 @@ class PaymentLink:
             "stripe_hosted": self.stripe_hosted,
             "elapsed_ms": self.elapsed_ms,
             "warnings": list(self.warnings),
+            "link_type": self.link_type,
+            "amount_due": self.amount_due,
+            "business_minimum_seats": self.business_minimum_seats,
         }
 
 
@@ -228,10 +412,18 @@ class PaymentLink:
 
 
 def normalize_plan(plan: str) -> str:
-    """Map a user-facing plan name onto ``plus`` / ``team``."""
+    """Map a user-facing plan name onto ``go`` / ``plus`` / ``pro_lite`` / ``pro`` / ``pro_max`` / ``team``."""
     value = str(plan or "").strip().lower().replace("-", "_").replace(" ", "_")
     if value in {"team", "business", "chatgptteamplan", "team_plan"}:
         return "team"
+    if value in {"go", "chatgptgoplan"}:
+        return "go"
+    if value in {"pro_lite", "pro100", "pro_100", "chatgptproliteplan"}:
+        return "pro_lite"
+    if value in {"pro", "pro200", "pro_200", "chatgptproplan"}:
+        return "pro"
+    if value in {"pro_max", "pro500", "pro_500", "chatgptpromaxplan"}:
+        return "pro_max"
     return "plus"
 
 
@@ -304,7 +496,7 @@ def build_checkout_body(
     """
     plan_key = normalize_plan(plan)
     body: dict[str, Any] = {
-        "plan_name": PLAN_TEAM if plan_key == "team" else PLAN_PLUS,
+        "plan_name": PLAN_NAME_MAP.get(plan_key, PLAN_PLUS),
         "checkout_ui_mode": "hosted",
         "billing_details": {
             "country": str(country or "").strip().upper(),
@@ -319,16 +511,15 @@ def build_checkout_body(
             "seat_quantity": max(1, int(seats or 2)),
         }
     # 两种优惠是**不同字段**：
-    #   promo_code      自定义优惠码（用户手输，比如 SAVE20）
+    #   promo_code      自定义优惠码（支持粘贴 chatgpt.com/p/xxx 或 ?promoCode=xxx 链接）
     #   promo_campaign  官方试用活动 id（例如 plus-1-month-free），走对象结构
-    # 参考实现 openai-plus-vxt 用的就是后者；两者可以并存，互不覆盖。
     campaign = str(promo_campaign_id or "").strip()
     if campaign:
         body["promo_campaign"] = {
             "promo_campaign_id": campaign,
             "is_coupon_from_query_param": False,
         }
-    promo = str(promo_code or "").strip()
+    promo = normalize_promo_code(promo_code)
     if promo:
         body["promo_code"] = promo
     return body
@@ -581,9 +772,12 @@ def detect_exit_country(proxy: str = "", timeout_seconds: float = 8.0) -> str:
     """
     key = str(proxy or "")
     now = time.monotonic()
-    cached = _exit_country_cache.get(key)
-    if cached and now - cached[0] < _EXIT_COUNTRY_TTL:
-        return cached[1]
+    with _exit_country_lock:
+        cached = _exit_country_cache.get(key)
+        if cached:
+            ttl = _EXIT_COUNTRY_TTL if cached[1] else _EXIT_COUNTRY_FAIL_TTL
+            if now - cached[0] < ttl:
+                return cached[1]
 
     country = ""
     session = None
@@ -605,11 +799,13 @@ def detect_exit_country(proxy: str = "", timeout_seconds: float = 8.0) -> str:
 
     # 回收过期项：这是个按代理名 key 的常驻缓存，长期跑 + 大量短效粘性代理
     # 时不回收会无界增长（每项只是时间戳+国家码，但架不住键多）。
-    if len(_exit_country_cache) > 256:
-        for cache_key, entry in list(_exit_country_cache.items()):
-            if now - entry[0] >= _EXIT_COUNTRY_TTL:
-                _exit_country_cache.pop(cache_key, None)
-    _exit_country_cache[key] = (now, country)
+    with _exit_country_lock:
+        if len(_exit_country_cache) > 256:
+            for cache_key, entry in list(_exit_country_cache.items()):
+                ttl = _EXIT_COUNTRY_TTL if entry[1] else _EXIT_COUNTRY_FAIL_TTL
+                if now - entry[0] >= ttl:
+                    _exit_country_cache.pop(cache_key, None)
+        _exit_country_cache[key] = (now, country)
     return country
 
 
@@ -849,6 +1045,243 @@ def resolve_checkout_token(row: dict, *, proxy: str = "") -> tuple[str, str]:
     return stored, "session"
 
 
+def generate_short_payment_link(
+    access_token: str,
+    *,
+    cookie_header: str = "",
+    device_id: str = "",
+    proxy: str = "",
+    plan: str = "team",
+    profile: str = "",
+    country: str = "",
+    currency: str = "",
+    locale: str = "",
+    workspace_name: str = "MyTeam",
+    interval: str = "month",
+    seats: int = 1,
+    promo_code: str = "",
+    promo_campaign_id: str = "",
+    max_seat_attempts: int = 5,
+    seat_poll_delay: float = 1.2,
+    timeout_seconds: float = 30.0,
+    session_factory: Callable[[], Any] | None = None,
+) -> PaymentLink:
+    """生成 jinmo 同款「短链接」（custom checkout oaics_ + Team 1 席降席舞步）。
+
+    流程（与 jinmo ``upstream_one_seat.py`` / ``card_payment.py`` 对齐）：
+      - Team 1 席：POST /checkout（custom, 2 席, promo_code）→ GET detail 抽
+        ``business_minimum_seats=1`` → POST /checkout/update 降 1 席（再带一次 promo_code）
+      - Team ≥2 席或 Plus：直接 custom 建单并读 detail
+    返回站内 ``chatgpt.com/checkout/{entity}/{oaics_id}`` 短链接以及 ``checkout_session_id``
+    （可直接无缝带入卡直付的同会话重试框直接付款）。
+    """
+    from regix.services.card_payment import (
+        CHECKOUT_API,
+        CardPaymentError,
+        _checkout_call,
+        _session_expired,
+        build_custom_checkout_body,
+        build_update_one_seat_body,
+        card_checkout_headers,
+        checkout_detail,
+        deep_find,
+    )
+
+    token = normalize_access_token(access_token)
+    if not token:
+        raise PaymentLinkError("access_token_missing")
+
+    plan_key = normalize_plan(plan)
+    plan_name = PLAN_NAME_MAP.get(plan_key, PLAN_PLUS)
+    resolved = resolve_profile(profile=profile, country=country, currency=currency, locale=locale)
+    promo = normalize_promo_code(promo_code)
+    campaign = str(promo_campaign_id or "").strip()
+    target_seats = max(1, int(seats or 1))
+    interval_norm = "year" if str(interval or "").strip().lower() == "year" else "month"
+
+    started = time.monotonic()
+    session = None
+    try:
+        session = (
+            session_factory()
+            if session_factory is not None
+            else create_http_session(proxy=proxy or None, impersonate="chrome110")
+        )
+        headers = card_checkout_headers(token, cookie_header=cookie_header, device_id=device_id)
+        body = build_custom_checkout_body(
+            plan_name=plan_name,
+            country=resolved.country,
+            currency=resolved.currency,
+            promo_code=promo,
+            promo_campaign_id=campaign,
+            workspace_name=workspace_name or "MyTeam",
+            interval=interval_norm,
+            seats=target_seats if target_seats >= 2 else 2,
+        )
+
+        checkout_id = ""
+        processor_entity = "openai_llc"
+        detail: dict[str, Any] = {}
+        min_seats_seen: int | None = None
+
+        try:
+            if plan_key == "team" and target_seats == 1:
+                created: dict[str, Any] = {}
+                reached_one = False
+                for _attempt in range(1, max(1, int(max_seat_attempts)) + 1):
+                    body["purchase_attempt_id"] = str(uuid4())
+                    created = _checkout_call(session, "POST", CHECKOUT_API, headers, body, timeout_seconds)
+                    checkout_id = str(deep_find(created, {"checkout_session_id"}) or "")
+                    if not checkout_id:
+                        time.sleep(seat_poll_delay)
+                        continue
+                    processor_entity = str(
+                        deep_find(created, {"processor_entity", "processorEntity"})
+                        or infer_merchant_path(resolved.country)
+                    )
+                    detail = checkout_detail(
+                        session, checkout_id,
+                        processor_entity=processor_entity,
+                        headers=headers,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    if _session_expired(detail):
+                        raise PaymentLinkError(
+                            "checkout_session_expired",
+                            detail=f"会话已过期（id={checkout_id}）",
+                        )
+                    raw_min = deep_find(detail, {"business_minimum_seats", "businessMinimumSeats"})
+                    try:
+                        min_seats_seen = int(raw_min) if raw_min is not None else 2
+                    except (TypeError, ValueError):
+                        min_seats_seen = 2
+                    if min_seats_seen == 1:
+                        reached_one = True
+                        break
+                    time.sleep(seat_poll_delay)
+                if not reached_one:
+                    raise PaymentLinkError(
+                        "min_seats_unreachable",
+                        detail=f"{max_seat_attempts} 次尝试内 business_minimum_seats 未降到 1",
+                    )
+                update_body = build_update_one_seat_body(
+                    created,
+                    promo_code=promo,
+                    processor_entity=processor_entity,
+                    interval=interval_norm,
+                )
+                updated = _checkout_call(
+                    session, "POST", f"{CHECKOUT_API}/update", headers, update_body, timeout_seconds
+                )
+                if isinstance(updated, dict) and updated.get("success") is False:
+                    raise PaymentLinkError("checkout_update_failed")
+                detail = checkout_detail(
+                    session, checkout_id,
+                    processor_entity=processor_entity,
+                    headers=headers,
+                    timeout_seconds=timeout_seconds,
+                )
+            else:
+                created = _checkout_call(session, "POST", CHECKOUT_API, headers, body, timeout_seconds)
+                checkout_id = str(deep_find(created, {"checkout_session_id"}) or "")
+                if not checkout_id:
+                    raise PaymentLinkError("checkout_no_session")
+                processor_entity = str(
+                    deep_find(created, {"processor_entity", "processorEntity"})
+                    or infer_merchant_path(resolved.country)
+                )
+                detail = checkout_detail(
+                    session, checkout_id,
+                    processor_entity=processor_entity,
+                    headers=headers,
+                    timeout_seconds=timeout_seconds,
+                )
+                if _session_expired(detail):
+                    raise PaymentLinkError(
+                        "checkout_session_expired",
+                        detail=f"会话已过期（id={checkout_id}）",
+                    )
+        except CardPaymentError as exc:
+            raise PaymentLinkError(
+                exc.code, http_status=exc.http_status, detail=exc.detail
+            ) from exc
+        except PaymentLinkError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if _looks_like_proxy_failure(exc):
+                raise PaymentLinkError("proxy_unavailable", detail=str(exc)[:200]) from exc
+            raise
+
+        internal_url = f"https://chatgpt.com/checkout/{processor_entity}/{checkout_id}"
+        direct_url = str(
+            deep_find(detail, {"url", "checkout_url", "checkoutUrl"}) or internal_url
+        ).strip()
+        amount_due = deep_find(detail, {"amount_due", "amount_total", "amount"})
+        amount_int = int(amount_due) if isinstance(amount_due, int) else None
+        currency_found = str(deep_find(detail, {"currency"}) or resolved.currency).strip().upper()
+
+        urls: dict[str, str] = {
+            "short": internal_url,
+            "internal": internal_url,
+            "openai": direct_url if direct_url.startswith("https://pay.openai.com/") else "",
+            "stripe": "",
+            "checkout_session_id": checkout_id,
+            "processor_entity": processor_entity,
+        }
+        # 若 OpenAI 分流给了 cs_live_ 会话，顺带把 pay.openai.com 长链也补齐
+        warnings: list[str] = []
+        stripe_hosted = False
+        if checkout_id.startswith("cs_"):
+            pk = str(
+                deep_find(detail, {"publishable_key", "stripe_publishable_key"})
+                or DEFAULT_STRIPE_PK
+            )
+            try:
+                stripe_payload = _post_stripe_init(
+                    session, checkout_id, pk, resolved.locale, timeout_seconds
+                )
+                hosted_url = ""
+                for key in ("stripe_hosted_url", "hosted_url", "url"):
+                    val = stripe_payload.get(key)
+                    if isinstance(val, str) and val.strip():
+                        hosted_url = val.strip()
+                        break
+                if hosted_url:
+                    urls["stripe"] = hosted_url
+                    urls["openai"] = rewrite_host(hosted_url, _OPENAI_HOST)
+                    stripe_hosted = True
+            except PaymentLinkError as exc:
+                warnings.append(f"stripe_init_failed:{exc.code}")
+
+        return PaymentLink(
+            url=urls["openai"] or internal_url,
+            urls=urls,
+            plan=plan_key,
+            plan_name=plan_name,
+            country=resolved.country,
+            currency=currency_found,
+            locale=resolved.locale,
+            checkout_session_id=checkout_id,
+            processor_entity=processor_entity,
+            stripe_hosted=stripe_hosted,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            warnings=warnings,
+            link_type="short",
+            amount_due=amount_int,
+            business_minimum_seats=min_seats_seen,
+        )
+    except PaymentLinkError as exc:
+        if exc.code == "checkout_country_mismatch" and not exc.exit_country:
+            exc.exit_country = detect_exit_country(proxy)
+        raise
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+
 def generate_payment_link_for_account(
     email: str,
     *,
@@ -863,14 +1296,12 @@ def generate_payment_link_for_account(
     promo_code: str = "",
     promo_campaign_id: str = "",
     proxy: str = "",
+    link_type: str = "long",
+    auto_proxy: bool = False,
     timeout_seconds: float = 20.0,
 ) -> PaymentLink:
-    """Generate a payment link for an account stored in the local database.
-
-    The access token, session cookies and device id come from the stored row;
-    the proxy falls back to the proxy the account was registered with. The
-    token never travels through the API layer.
-    """
+    """Generate a long (hosted) or short (custom 1-seat) payment link for an account."""
+    from regix.services.payment_proxy import PaymentProxyError, ensure_payment_proxy
     from regix.storage import facade as db
 
     normalized = str(email or "").strip().lower()
@@ -883,28 +1314,64 @@ def generate_payment_link_for_account(
     extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
     effective_proxy = str(proxy or "").strip() or str(extra.get("proxy") or "").strip()
 
+    resolved_preview = resolve_profile(
+        profile=profile, country=country, currency=currency, locale=locale
+    )
+    if auto_proxy:
+        try:
+            proxy_meta = ensure_payment_proxy(
+                resolved_preview.country,
+                explicit_proxy=effective_proxy,
+                log=lambda m: logger.info(m),
+            )
+            effective_proxy = proxy_meta["proxy"]
+        except PaymentProxyError as exc:
+            raise PaymentLinkError(
+                "payment_proxy_unavailable", detail=exc.detail or exc.code
+            ) from exc
+
     token, token_source = resolve_checkout_token(row, proxy=effective_proxy)
     if not token:
         raise PaymentLinkError("access_token_missing")
 
+    lt = str(link_type or "long").strip().lower()
     try:
-        link = generate_payment_link(
-            token,
-            cookie_header=str(row.get("cookie_header") or ""),
-            device_id=str(row.get("device_id") or ""),
-            proxy=effective_proxy,
-            plan=plan,
-            profile=profile,
-            country=country,
-            currency=currency,
-            locale=locale,
-            workspace_name=workspace_name,
-            interval=interval,
-            seats=seats,
-            promo_code=promo_code,
-            promo_campaign_id=promo_campaign_id,
-            timeout_seconds=timeout_seconds,
-        )
+        if lt == "short":
+            link = generate_short_payment_link(
+                token,
+                cookie_header=str(row.get("cookie_header") or ""),
+                device_id=str(row.get("device_id") or ""),
+                proxy=effective_proxy,
+                plan=plan,
+                profile=profile,
+                country=country,
+                currency=currency,
+                locale=locale,
+                workspace_name=workspace_name or "MyTeam",
+                interval=interval,
+                seats=seats,
+                promo_code=promo_code,
+                promo_campaign_id=promo_campaign_id,
+                timeout_seconds=max(timeout_seconds, 30.0),
+            )
+        else:
+            link = generate_payment_link(
+                token,
+                cookie_header=str(row.get("cookie_header") or ""),
+                device_id=str(row.get("device_id") or ""),
+                proxy=effective_proxy,
+                plan=plan,
+                profile=profile,
+                country=country,
+                currency=currency,
+                locale=locale,
+                workspace_name=workspace_name,
+                interval=interval,
+                seats=seats,
+                promo_code=promo_code,
+                promo_campaign_id=promo_campaign_id,
+                timeout_seconds=timeout_seconds,
+            )
     except PaymentLinkError as exc:
         # 把「token 用错了」从「账号被风控」里拆出来，否则用户看到的是
         # "unusual activity"，会以为是号废了。

@@ -4,8 +4,9 @@ import http from './request'
 export const getPaymentAccount = (email) =>
   http.get(`/api/payment/account/${encodeURIComponent(email)}`)
 
-// 支付区域预设（country/currency 组合，决定支付页币种和可用支付方式）
-export const listPaymentProfiles = () => http.get('/api/payment/profiles')
+// 支付区域预设 + jinmo 94 国实时价格参考（按 plan 拉取不同套餐的低价排序）
+export const listPaymentProfiles = (params = {}) =>
+  http.get('/api/payment/profiles', { params })
 
 // 为已注册账号生成 Plus/Team 支付链接。
 // 只传邮箱和选项，access_token 由后端从本地库里取，不会经过浏览器。
