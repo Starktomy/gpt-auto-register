@@ -610,6 +610,7 @@ class RegistrationMixin:
         email = email.strip()
         self.result.email = email
         login_password = (password or "").strip()
+        pw_is_real = bool(login_password)
         if login_password:
             self.result.password = login_password
         else:
@@ -678,6 +679,24 @@ class RegistrationMixin:
                     logger.info("登录分支: email_otp_verification")
                     # 同上：authorize/continue 已 trigger 发码，kickoff_otp_delivery 必须只 resend。
                     self._is_existing_account = True
+                    if pw_is_real and login_password and self._step_allows_password(login_step):
+                        logger.info("登录页默认 email_otp_verification，但支持 password 登录，优先尝试旧密码+2FA 免收件登录")
+                        try:
+                            login_resp = self.login_password_verify(login_password)
+                            page_type = (self._extract_page_type(login_resp) or "").lower()
+                            continue_url = self._normalize_continue_url(
+                                self._extract_continue_url_from_step(login_resp)
+                            )
+                            if self._is_mfa_challenge_state(page_type, continue_url):
+                                page_type, continue_url = self._solve_mfa_challenge_step(
+                                    login_resp, continue_url, email
+                                )
+                        except Exception as pw_exc:
+                            logger.warning("切换密码登录失败，回退邮箱 OTP: %s", pw_exc)
+                            page_type = "email_otp_verification"
+                            continue_url = self._normalize_continue_url(
+                                self._extract_continue_url_from_step(login_step)
+                            )
                 else:
                     logger.info(
                         "login screen_hint 未直接命中已有账号完成态: page_type=%s continue_url=%s",

@@ -468,6 +468,25 @@ class ClientMixin:
         return (payload.get("url", "") or "").strip()
 
     @staticmethod
+    def _step_allows_password(step) -> bool:
+        """Return True when the auth step lists 'password' as an available login method."""
+        if not isinstance(step, dict):
+            return False
+        candidates = []
+        page = step.get("page")
+        payload = page.get("payload") if isinstance(page, dict) else None
+        if isinstance(payload, dict) and isinstance(payload.get("login_methods"), list):
+            candidates.append(payload.get("login_methods"))
+        cas = step.get("oai-client-auth-session")
+        if isinstance(cas, dict) and isinstance(cas.get("login_methods"), list):
+            candidates.append(cas.get("login_methods"))
+        for methods in candidates:
+            for item in methods:
+                if isinstance(item, dict) and str(item.get("type") or "").strip().lower() == "password":
+                    return True
+        return False
+
+    @staticmethod
     def _b64url_no_pad(raw: bytes) -> str:
         return base64.urlsafe_b64encode(raw).decode("utf-8").rstrip("=")
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import secrets
 import string
 import time
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 from regix.config import Config
 from regix.openai.auth_flow import AuthFlow
@@ -136,6 +139,24 @@ def _check_password_action(row: dict, proxy: str = "") -> str:
     return "unknown"
 
 
+def _decode_auth_error_code(url: str) -> str:
+    """Extract errorCode from OpenAI auth /error?payload=... redirect URLs."""
+    text = str(url or "").strip()
+    if "/error" not in text or "payload=" not in text:
+        return ""
+    try:
+        raw = parse_qs(urlparse(text).query).get("payload", [""])[0]
+        if not raw:
+            return ""
+        raw += "=" * (-len(raw) % 4)
+        data = json.loads(base64.urlsafe_b64decode(raw.encode("utf-8")).decode("utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("errorCode") or "").strip()
+    except Exception:
+        return ""
+    return ""
+
+
 def change_account_password(
     email: str,
     *,
@@ -214,6 +235,7 @@ def change_account_password(
         # ── 路径 A: reauth（已有旧密码或 add_password 时优先尝试）──
         if mode_norm == "reauth" or (mode_norm == "auto" and (old_password or want_add)):
             flow = _new_flow()
+            no_fallback = False
             try:
                 if not flow.warmup():
                     raise PasswordChangeError("warmup 失败，未能获取 oai-did")
@@ -228,6 +250,12 @@ def change_account_password(
                     },
                 )
                 device_id = flow.auth_oauth_init(auth_url)
+                err_code = _decode_auth_error_code(getattr(flow, "_oauth_init_final_url", ""))
+                if err_code:
+                    no_fallback = True
+                    raise PasswordChangeError(
+                        f"OpenAI 拒绝进入改密流程 ({err_code})，请稍后重试"
+                    )
                 sentinel = flow.get_sentinel_token(device_id)
                 step = flow.authorize_continue(
                     normalized,
@@ -241,8 +269,15 @@ def change_account_password(
                     flow._extract_continue_url_from_step(step)
                 )
 
-                if page_type == "login_password" or "/log-in/password" in continue_url:
+                pw_verified = False
+                allows_pw = bool(
+                    old_password
+                    and callable(getattr(flow, "_step_allows_password", None))
+                    and flow._step_allows_password(step)
+                )
+                if (page_type == "login_password" or "/log-in/password" in continue_url or allows_pw) and old_password:
                     step = flow.login_password_verify(old_password)
+                    pw_verified = True
                     page_type = (flow._extract_page_type(step) or "").lower()
                     continue_url = flow._normalize_continue_url(
                         flow._extract_continue_url_from_step(step)
@@ -252,7 +287,17 @@ def change_account_password(
                     )
 
                 if page_type == "email_otp_verification" or "/email-verification" in continue_url:
-                    mail_provider = build_mail_provider(normalized, allow_missing=False)
+                    try:
+                        mail_provider = build_mail_provider(normalized, allow_missing=False)
+                    except CodexLoginError as exc:
+                        no_fallback = True
+                        if pw_verified:
+                            raise PasswordChangeError(
+                                "旧密码与 2FA 已验证通过，但 OpenAI 仍强制要求邮箱验证码确认改密；该账号未配置收件邮箱凭证"
+                            ) from exc
+                        raise PasswordChangeError(
+                            f"OpenAI 要求邮箱验证码，且该账号未配置收件邮箱凭证（{exc}）"
+                        ) from exc
                     otp_sent_at = time.time()
                     if not flow.kickoff_otp_delivery("existing_change_pw_reauth"):
                         flow.send_otp(referer="https://auth.openai.com/email-verification")
@@ -283,7 +328,7 @@ def change_account_password(
                 _close_flow(flow)
                 if "change_password_ineligible" in str(exc) and not want_add:
                     saw_ineligible = True
-                if mode_norm == "reauth":
+                if mode_norm == "reauth" or no_fallback:
                     raise PasswordChangeError(str(exc)) from exc
                 logger.info("[change-pw] %s reauth 回退到 reset 模式: %s", normalized, exc)
 

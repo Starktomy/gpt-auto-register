@@ -778,3 +778,117 @@ def test_change_password_uses_add_mode_when_eligible(monkeypatch, clean_db):
     assert auth_call[1]["post_login_add_password"] == "true"
     sub_call = [c for c in calls if c[0] == "submit_new_password"][0]
     assert sub_call[2] is True
+
+
+def test_step_allows_password_and_switch_flows(monkeypatch, clean_db):
+    import pytest
+    from regix.config import Config
+    from regix.openai.auth_flow import AuthFlow
+    from regix.openai.client import ClientMixin
+    import regix.services.codex_login as cl
+    import regix.services.password_change as pc
+
+    assert ClientMixin._step_allows_password(
+        {"page": {"payload": {"login_methods": [{"type": "passwordless_otp"}, {"type": "password"}]}}}
+    ) is True
+    assert ClientMixin._step_allows_password(
+        {"page": {"payload": {"login_methods": [{"type": "passwordless_otp"}]}}}
+    ) is False
+
+    # 1) _codex_drive_login_from_log_in switches from email_otp_verification -> password + MFA without OTP
+    flow = AuthFlow(Config())
+    try:
+        flow.result.email = "pwswitch@example.com"
+        flow.result.password = "OldPassword123!"
+        flow.result.totp_secret = "JBSWY3DPEHPK3PXP"
+        flow.result.device_id = "dev-1"
+        monkeypatch.setattr(flow, "get_sentinel_token", lambda did: "sent-1")
+        monkeypatch.setattr(
+            flow,
+            "authorize_continue",
+            lambda **kw: {
+                "page": {
+                    "type": "email_otp_verification",
+                    "payload": {"login_methods": [{"type": "passwordless_otp"}, {"type": "password"}]},
+                },
+                "continue_url": "https://auth.openai.com/email-verification",
+            },
+        )
+        monkeypatch.setattr(
+            flow,
+            "login_password_verify",
+            lambda pw: {
+                "page": {"type": "mfa_challenge", "payload": {"factor_id": "fac_switch"}},
+                "continue_url": "https://auth.openai.com/mfa-challenge/fac_switch?auth_page=xyz",
+            },
+        )
+        monkeypatch.setattr(
+            flow,
+            "submit_mfa_totp",
+            lambda code, cid: {"continue_url": "https://auth.openai.com/consent"},
+        )
+        no_otp_mail = SimpleNamespace(
+            wait_for_otp=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not wait for OTP"))
+        )
+        out = flow._codex_drive_login_from_log_in(mail_provider=no_otp_mail)
+        assert out == "https://auth.openai.com/consent"
+    finally:
+        flow.session.close()
+
+    # 2) change_account_password switches to password + MFA without touching mailbox when OpenAI advances
+    clean_db.save_registered(
+        {
+            "email": "pwswitch@example.com",
+            "password": "OldPassword123!",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "access_token": _jwt(),
+        }
+    )
+
+    class _SwitchPwFlow(_FakePwFlow):
+        def _step_allows_password(self, step):
+            return ClientMixin._step_allows_password(step)
+
+        def authorize_continue(self, email, sentinel, **kwargs):
+            return {
+                "page": {
+                    "type": "email_otp_verification",
+                    "payload": {"login_methods": [{"type": "passwordless_otp"}, {"type": "password"}]},
+                },
+                "continue_url": "https://auth.openai.com/email-verification",
+            }
+
+    monkeypatch.setattr(pc, "_check_password_action", lambda row, proxy="": "reset")
+    monkeypatch.setattr(
+        pc,
+        "build_mail_provider",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not require mailbox when pw+mfa succeeds")),
+    )
+    monkeypatch.setattr(
+        pc,
+        "AuthFlow",
+        lambda cfg, env_overrides=None, account_callback=None: _SwitchPwFlow(cfg, env_overrides, account_callback),
+    )
+    res_ok = pc.change_account_password("pwswitch@example.com", new_password="NewStrongPassword#10", mode="auto")
+    assert res_ok["ok"] is True
+    assert res_ok["mode"] == "reauth"
+
+    # 3) If OpenAI still forces email_otp_verification after pw+MFA and no mailbox exists, raise clear error
+    class _ForcedOtpAfterPwFlow(_SwitchPwFlow):
+        def login_password_verify(self, password):
+            return {
+                "page": {"type": "email_otp_verification"},
+                "continue_url": "https://auth.openai.com/email-verification",
+            }
+
+    def _missing_mail(*a, **kw):
+        raise cl.CodexLoginError("号池里没有 pwswitch@example.com，取不到验证码用的邮箱凭证")
+
+    monkeypatch.setattr(pc, "build_mail_provider", _missing_mail)
+    monkeypatch.setattr(
+        pc,
+        "AuthFlow",
+        lambda cfg, env_overrides=None, account_callback=None: _ForcedOtpAfterPwFlow(cfg, env_overrides, account_callback),
+    )
+    with pytest.raises(pc.PasswordChangeError, match="旧密码与 2FA 已验证通过，但 OpenAI 仍强制要求邮箱验证码确认改密"):
+        pc.change_account_password("pwswitch@example.com", new_password="NewStrongPassword#11", mode="auto")

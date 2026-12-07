@@ -285,6 +285,14 @@ class OAuthMixin:
             step = self.login_password_verify(password)
             page_type = self._extract_page_type(step)
             continue_url = self._normalize_continue_url(self._extract_continue_url_from_step(step))
+        elif pw_is_real and password and self._step_allows_password(step):
+            logger.info("Codex 登录页默认 email_otp_verification，但支持 password 登录，优先尝试旧密码+2FA")
+            try:
+                step = self.login_password_verify(password)
+                page_type = self._extract_page_type(step)
+                continue_url = self._normalize_continue_url(self._extract_continue_url_from_step(step))
+            except Exception as pw_exc:
+                logger.warning("Codex 切换密码登录失败，回退后续分支: %s", pw_exc)
 
         # mfa-challenge 分支（密码验证后需要 TOTP 2FA）
         if self._is_mfa_challenge_state(page_type, continue_url):
