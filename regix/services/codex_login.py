@@ -8,13 +8,14 @@ mailbox OTP across ``outlook``, ``imap``, ``icloud_relay``, ``remail``, and
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import time
 from typing import Optional
 
 from regix.config import Config
 from regix.openai.auth_flow import AuthFlow
-from regix.openai.codex_token import refresh_codex_token
 from regix.providers.sms.provider import PhoneCallbackController
 from regix.storage import facade as db
 
@@ -212,12 +213,16 @@ def login_and_exchange(
     otp_timeout: int = 180,
     save: bool = True,
     require_refresh_token: bool = True,
+    fingerprint: Optional[dict] = None,
 ) -> tuple[AuthFlow, dict, dict]:
     """Log an existing account back in and run the Codex OAuth exchange.
 
     Returns ``(flow, result, row)``. With ``save=True`` the refreshed tokens
     and session fields are written back in-place without touching password,
     2FA secret, or ``extra_json``.
+
+    ``fingerprint``：沿用这个号粘住的指纹（services.fingerprint_ops 负责 TTL /
+    封禁判断）。传 None 就随机生成一套新的 —— 首次登录或撞墙换新时走这条。
     """
     normalized = str(email or "").strip().lower()
     row = db.get_registered(normalized)
@@ -251,6 +256,7 @@ def login_and_exchange(
         sms_callback=_build_sms_callback(),
         env_overrides=env_overrides,
         account_callback=_account_callback,
+        fingerprint=fingerprint,
     )
     login_exc: Exception | None = None
     try:
@@ -304,9 +310,10 @@ def _try_refresh_via_session_token(
         return None
     session = None
     try:
+        from regix.fingerprint.generator import pick_impersonate
         from regix.http.client import create_http_session
 
-        session = create_http_session(proxy=proxy or None, impersonate="chrome110")
+        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
         session.cookies.set("__Secure-next-auth.session-token", st, domain=".chatgpt.com")
         device_id = str(row.get("device_id") or "").strip()
         if device_id:
@@ -364,6 +371,43 @@ def _try_refresh_via_session_token(
                 pass
 
 
+def fresh_session_access_token(email: str, *, proxy: str = "") -> str:
+    """用库里的 session_token 换当前 web access_token，**仅当未过期才返回**。
+
+    ``/api/auth/session`` 回 200 ≠ session 活着：2026-12-07 实测两个号的 session
+    接口都回 200，但给的 AT 是一個月前签发、exp 已过，支付端点直接 401
+    "Could not parse your authentication token"。所以以 AT 的 exp 为准 ——
+    过期就当 session 已死，返回空串让调用方退到 Codex RT 那一档。
+    """
+    normalized = str(email or "").strip().lower()
+    row = db.get_registered(normalized) if normalized else None
+    if not row or not str(row.get("session_token") or "").strip():
+        return ""
+    if not _try_refresh_via_session_token(normalized, row, proxy=proxy):
+        return ""
+    at = str((db.get_registered(normalized) or {}).get("access_token") or "").strip()
+    if not at:
+        return ""
+    if _jwt_expired(at):
+        logger.info("[codex-login] %s 的 session AT 已过期（session 实际已死）", normalized)
+        return ""
+    return at
+
+
+def _jwt_expired(token: str, *, skew_seconds: int = 60) -> bool:
+    """JWT 的 exp 是否已过（解不出来一律当过期处理 —— 宁可退档）。"""
+    try:
+        parts = str(token or "").split(".")
+        if len(parts) < 2:
+            return True
+        encoded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")))
+        exp = int(payload.get("exp") or 0)
+    except Exception:
+        return True
+    return exp <= int(time.time()) + max(0, int(skew_seconds))
+
+
 def relogin_account(
     email: str,
     *,
@@ -385,25 +429,18 @@ def relogin_account(
         rt = str(row.get("refresh_token") or "").strip()
         if rt:
             try:
-                fresh = refresh_codex_token(rt, proxy=effective_proxy)
-                new_at = str(fresh.get("access_token") or "").strip()
-                if new_at:
-                    new_rt = str(fresh.get("refresh_token") or "").strip()
-                    new_id = str(fresh.get("id_token") or "").strip()
-                    db.update_registered_session(
-                        normalized,
-                        access_token=new_at,
-                        refresh_token=new_rt or None,
-                        id_token=new_id or None,
-                    )
-                    return {
-                        "ok": True,
-                        "email": normalized,
-                        "method": "codex_refresh",
-                        "has_access_token": True,
-                        "has_refresh_token": bool(new_rt or rt),
-                        "has_session_token": bool(row.get("session_token")),
-                    }
+                # 刷新 + 轮换落库统一走 token_ops（缺 RT / 刷新失败抛错，回落完整重登）
+                from regix.services.token_ops import refresh_and_store_tokens
+
+                fresh = refresh_and_store_tokens(normalized, rt, proxy=effective_proxy)
+                return {
+                    "ok": True,
+                    "email": normalized,
+                    "method": "codex_refresh",
+                    "has_access_token": True,
+                    "has_refresh_token": bool(fresh.get("refresh_token") or rt),
+                    "has_session_token": bool(row.get("session_token")),
+                }
             except Exception as exc:  # noqa: BLE001
                 logger.info("[relogin] %s RT 刷新失败，回落完整重登: %s", normalized, exc)
 
@@ -414,13 +451,52 @@ def relogin_account(
             if sess_res:
                 return sess_res
 
-    flow, result, _row = login_and_exchange(
-        normalized,
-        proxy=effective_proxy,
-        otp_timeout=otp_timeout,
-        save=True,
-        require_refresh_token=require_refresh_token,
+    # ── 指纹粘性（2026-12-07）：沿用这个号存着的指纹，撞 CF 墙才换新 ──
+    from regix.services.fingerprint_ops import (
+        load_sticky_fingerprint,
+        mark_fingerprint_used,
+        save_sticky_fingerprint,
     )
+
+    sticky_fp = load_sticky_fingerprint(normalized)
+    try:
+        flow, result, _row = login_and_exchange(
+            normalized,
+            proxy=effective_proxy,
+            otp_timeout=otp_timeout,
+            save=True,
+            require_refresh_token=require_refresh_token,
+            fingerprint=sticky_fp,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # 粘着的指纹撞墙了（warmup 4 连 403 / 候选指纹全被封）→ 记命中已由
+        # warmup 做过，这里换一份新指纹重来一次；只重试一次，避免死循环。
+        if sticky_fp is None or not _looks_like_fingerprint_block(str(exc)):
+            raise
+        logger.warning(
+            "[relogin] %s 粘住的指纹 %s 撞 CF 墙（%s），换新指纹重试",
+            normalized,
+            sticky_fp.get("impersonate"),
+            str(exc)[:120],
+        )
+        flow, result, _row = login_and_exchange(
+            normalized,
+            proxy=effective_proxy,
+            otp_timeout=otp_timeout,
+            save=True,
+            require_refresh_token=require_refresh_token,
+            fingerprint=None,
+        )
+    # 把本次实际用上的指纹落库：沿用了粘着的那套 → 只记一次使用（保 TTL 计时）；
+    # 首次生成或撞墙重滚 → 粘住新的（重新计时、次数归零）。
+    try:
+        used_fp = getattr(flow, "_fingerprint", {}) or {}
+        if sticky_fp is not None and used_fp.get("impersonate") == sticky_fp.get("impersonate"):
+            mark_fingerprint_used(normalized)
+        else:
+            save_sticky_fingerprint(normalized, used_fp)
+    except Exception as exc:  # noqa: BLE001 - 粘不住不影响本次登录成功
+        logger.warning("[relogin] %s 指纹落库失败: %s", normalized, exc)
     try:
         return {
             "ok": True,
@@ -432,6 +508,15 @@ def relogin_account(
         }
     finally:
         _close_flow_session(flow)
+
+
+def _looks_like_fingerprint_block(message: str) -> bool:
+    """异常文案是否指向「指纹被 CF 拦」而非其它失败（OTP 超时 / 密码错等）。"""
+    low = str(message or "").lower()
+    return any(
+        k in low
+        for k in ("warmup", "oai-did", "拉黑", "候选指纹", "invalid_state", "403")
+    )
 
 
 def mint_codex_refresh_token(

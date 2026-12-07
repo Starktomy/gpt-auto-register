@@ -554,6 +554,15 @@ def _do_register(
             d["proxy"] = run_proxy
         # 落库（密码已在 2FA 之前回读补齐，这里 d 里该有的都有了）
         db.save_registered(d)
+        # 指纹粘性（2026-12-07）：把本次注册实际用的指纹存到这个号名下 ——
+        # 从出生就是「一台设备一个人」，之后的重登沿用同一套身份（除非被 CF
+        # 封或到期，见 services/fingerprint_ops）。存失败不影响注册成功。
+        try:
+            from regix.services.fingerprint_ops import save_sticky_fingerprint
+
+            save_sticky_fingerprint(str(d.get("email") or ""), getattr(flow, "_fingerprint", {}) or {})
+        except Exception as e:
+            logging.getLogger("registrar").warning(f"[register] 指纹落库失败（账号仍有效）: {e}")
         # ⚠️ 这里**不再**给 used_count +1：自动跑号时 pick_proxy() 选中代理
         #    已经预占了一格，成功就是确认这格；失败由 auto_loop 把预占还回去。
         #    但「单次注册」页是用户手填的代理，没走过 pick_proxy()，

@@ -9,13 +9,16 @@ from types import SimpleNamespace
 import pytest
 
 
-def _jwt(account_id: str = "acct-1") -> str:
-    payload = {
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": account_id,
-            "chatgpt_plan_type": "free",
+def _jwt(account_id: str | dict = "acct-1") -> str:
+    if isinstance(account_id, dict):
+        payload = account_id
+    else:
+        payload = {
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": account_id,
+                "chatgpt_plan_type": "free",
+            }
         }
-    }
     encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     return f"header.{encoded}.signature"
 
@@ -73,8 +76,8 @@ def test_build_mail_provider_supports_icloud_relay_remail_cf_and_missing(clean_d
 
 
 def test_relogin_fast_paths_and_plan_check_auto_relogin(monkeypatch, clean_db):
-    import regix.services.codex_login as cl
     import regix.services.plan_check as pc
+    import regix.services.token_ops as token_ops_module
 
     clean_db.save_registered(
         {
@@ -87,10 +90,11 @@ def test_relogin_fast_paths_and_plan_check_auto_relogin(monkeypatch, clean_db):
         }
     )
 
+    # 刷新缝统一在 token_ops（2026-12-07 起全应用唯一实现）
     monkeypatch.setattr(
-        cl,
+        token_ops_module,
         "refresh_codex_token",
-        lambda rt, proxy="": {
+        lambda rt, timeout=30, proxy="": {
             "access_token": "fresh-at",
             "refresh_token": "rt-new",
             "id_token": "id-new",
@@ -262,7 +266,7 @@ def test_change_password_reauth_and_fallback_and_early_persist(monkeypatch, clea
     monkeypatch.setattr(
         pc,
         "AuthFlow",
-        lambda cfg, env_overrides=None, account_callback=None: _FakePwFlow(
+        lambda cfg, env_overrides=None, account_callback=None, fingerprint=None: _FakePwFlow(
             cfg, env_overrides, account_callback, behavior="reauth_ok"
         ),
     )
@@ -281,7 +285,7 @@ def test_change_password_reauth_and_fallback_and_early_persist(monkeypatch, clea
     monkeypatch.setattr(
         pc,
         "AuthFlow",
-        lambda cfg, env_overrides=None, account_callback=None: _FakePwFlow(
+        lambda cfg, env_overrides=None, account_callback=None, fingerprint=None: _FakePwFlow(
             cfg, env_overrides, account_callback, behavior="reauth_fail_then_reset"
         ),
     )
@@ -294,7 +298,7 @@ def test_change_password_reauth_and_fallback_and_early_persist(monkeypatch, clea
     monkeypatch.setattr(
         pc,
         "AuthFlow",
-        lambda cfg, env_overrides=None, account_callback=None: _FakePwFlow(
+        lambda cfg, env_overrides=None, account_callback=None, fingerprint=None: _FakePwFlow(
             cfg, env_overrides, account_callback, behavior="token_refresh_boom"
         ),
     )
@@ -562,6 +566,11 @@ def test_rotate_impersonate_session_preserves_non_cf_cookies(monkeypatch):
 
     flow = AuthFlow(Config())
     try:
+        # 随机滚到的家族可能只有一条候选（如 firefox 仅 firefox133 存活），
+        # 无候选可换时 _rotate 返回 False —— 那是行为不是 bug。把候选钉死成
+        # 两条，本测试只测它该测的：旋转时非 CF cookie 的保留。
+        flow._impersonate_candidates = ["chrome146", "chrome150"]
+        flow._impersonate_idx = 0
         flow.session.cookies.set("__Secure-next-auth.state", "state-val", domain="chatgpt.com")
         flow.session.cookies.set("__Host-next-auth.csrf-token", "csrf-val", domain="chatgpt.com")
         flow.session.cookies.set("oai-did", "did-val", domain=".openai.com")
@@ -741,7 +750,7 @@ def test_change_password_reset_handles_email_otp_verification(monkeypatch, clean
     monkeypatch.setattr(
         pc,
         "AuthFlow",
-        lambda cfg, env_overrides=None, account_callback=None: _OtpResetFlow(cfg, env_overrides, account_callback),
+        lambda cfg, env_overrides=None, account_callback=None, fingerprint=None: _OtpResetFlow(cfg, env_overrides, account_callback),
     )
     res = pc.change_account_password("otp-reset@example.com", new_password="NewStrongPassword#9", mode="reset")
     assert res["ok"] is True
@@ -763,7 +772,7 @@ def test_change_password_uses_add_mode_when_eligible(monkeypatch, clean_db):
 
     flow_holder = {}
 
-    def _make_flow(cfg, env_overrides=None, account_callback=None):
+    def _make_flow(cfg, env_overrides=None, account_callback=None, fingerprint=None):
         f = _FakePwFlow(cfg, env_overrides, account_callback, behavior="reauth_ok")
         flow_holder["flow"] = f
         return f
@@ -867,7 +876,7 @@ def test_step_allows_password_and_switch_flows(monkeypatch, clean_db):
     monkeypatch.setattr(
         pc,
         "AuthFlow",
-        lambda cfg, env_overrides=None, account_callback=None: _SwitchPwFlow(cfg, env_overrides, account_callback),
+        lambda cfg, env_overrides=None, account_callback=None, fingerprint=None: _SwitchPwFlow(cfg, env_overrides, account_callback),
     )
     res_ok = pc.change_account_password("pwswitch@example.com", new_password="NewStrongPassword#10", mode="auto")
     assert res_ok["ok"] is True
@@ -888,7 +897,149 @@ def test_step_allows_password_and_switch_flows(monkeypatch, clean_db):
     monkeypatch.setattr(
         pc,
         "AuthFlow",
-        lambda cfg, env_overrides=None, account_callback=None: _ForcedOtpAfterPwFlow(cfg, env_overrides, account_callback),
+        lambda cfg, env_overrides=None, account_callback=None, fingerprint=None: _ForcedOtpAfterPwFlow(cfg, env_overrides, account_callback),
     )
     with pytest.raises(pc.PasswordChangeError, match="旧密码与 2FA 已验证通过，但 OpenAI 仍强制要求邮箱验证码确认改密"):
         pc.change_account_password("pwswitch@example.com", new_password="NewStrongPassword#11", mode="auto")
+
+
+def test_cpa_and_sub2api_json_export_and_api(monkeypatch, clean_db):
+    import base64
+    import io
+    import json
+    import zipfile
+    import regix.api.app as app_module
+    import regix.services.token_ops as token_ops_module
+    from fastapi.testclient import TestClient
+    from regix.services import export_formats
+
+    # 库里存的是网页 NextAuth 风格 token（aud 只有 api.openai.com/v1），
+    # CPA / Sub2API 上游不认 —— 导出前必须刷成 Codex 风格。
+    web_at1 = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-1", "chatgpt_user_id": "user-1", "organization_id": "org-1"}, "exp": 1900000000})
+    web_at2 = _jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-2", "chatgpt_user_id": "user-2", "organization_id": "org-2"}, "exp": 1900000000})
+
+    # 刷新端点吐出来的 Codex 风格 token（claim 层面与网页风格区分不开，
+    # 所以导出永远用「现刷出来的那张」，见 _refresh_rows_to_codex 的注释）
+    codex_at1 = _jwt({
+        "aud": ["https://api.openai.com/v1"],
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-1", "chatgpt_user_id": "user-1", "organization_id": "org-1"},
+        "exp": 1900000000,
+    })
+    codex_at2 = _jwt({
+        "aud": ["https://api.openai.com/v1"],
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-2", "chatgpt_user_id": "user-2", "organization_id": "org-2"},
+        "exp": 1900000000,
+    })
+
+    def fake_refresh(rt, *, timeout=30, proxy=""):
+        # 轮换是幂等的：rt-1 和 rt-1-new 都换回同一组（真实端点会一直往前滚）
+        mapping = {
+            "rt-1": (codex_at1, "rt-1-new", "id-1"),
+            "rt-1-new": (codex_at1, "rt-1-new", "id-1"),
+            "rt-2": (codex_at2, "rt-2-new", "id-2"),
+            "rt-2-new": (codex_at2, "rt-2-new", "id-2"),
+        }
+        if rt not in mapping:
+            raise RuntimeError(f"refresh failed for {rt}")
+        at, new_rt, idt = mapping[rt]
+        return {"access_token": at, "refresh_token": new_rt, "id_token": idt, "expires_in": 3600}
+
+    monkeypatch.setattr(token_ops_module, "refresh_codex_token", fake_refresh)
+
+    clean_db.save_registered({"email": "cpa1@example.com", "access_token": web_at1, "refresh_token": "rt-1"})
+    clean_db.save_registered({"email": "cpa2@example.com", "access_token": web_at2, "refresh_token": "rt-2"})
+    clean_db.save_registered({"email": "empty-at@example.com", "password": "only-password"})
+    clean_db.save_registered({"email": "bad-rt@example.com", "access_token": web_at1, "refresh_token": "rt-dead"})
+    # 有 AT 没 RT：claim 层面分不出风格，不许拿库存 token 兜底 -> 必须跳过
+    clean_db.save_registered({"email": "imported@example.com", "access_token": codex_at2})
+
+    # 1) 单号：导出的是刷新后的 Codex token，不是库存网页 token
+    blob1, fname1, mime1, cnt1, skip1 = export_formats.render_cpa_download([clean_db.get_registered("cpa1@example.com")])
+    assert fname1 == "cpa1@example.com.json"
+    assert mime1 == "application/json; charset=utf-8"
+    assert cnt1 == 1
+    assert skip1 == []
+    doc1 = json.loads(blob1.decode("utf-8"))
+    assert doc1["type"] == "codex"
+    assert doc1["email"] == "cpa1@example.com"
+    assert doc1["account_id"] == "acct-1"
+    assert doc1["access_token"] == codex_at1
+    assert doc1["refresh_token"] == "rt-1-new"
+    assert doc1["id_token"] == "id-1"
+
+    # 轮换出的新 RT 已落库（旧 RT 当场作废，不落库号就废了）
+    row1 = clean_db.get_registered("cpa1@example.com")
+    assert row1["refresh_token"] == "rt-1-new"
+    assert row1["access_token"] == codex_at1
+    assert row1["id_token"] == "id-1"
+
+    # 2) 多号：刷不动的（无凭证 / RT 已死）跳过并说明原因，其余进 zip
+    blob2, fname2, mime2, cnt2, skip2 = export_formats.render_cpa_download([
+        clean_db.get_registered("cpa1@example.com"),
+        clean_db.get_registered("empty-at@example.com"),
+        clean_db.get_registered("bad-rt@example.com"),
+        clean_db.get_registered("cpa2@example.com"),
+    ])
+    assert fname2 == "cpa_json.zip"
+    assert mime2 == "application/zip"
+    assert cnt2 == 2
+    assert {s["email"] for s in skip2} == {"empty-at@example.com", "bad-rt@example.com"}
+    assert any("刷新失败" in s["reason"] for s in skip2)
+    with zipfile.ZipFile(io.BytesIO(blob2), "r") as zf:
+        assert sorted(zf.namelist()) == ["cpa1@example.com.json", "cpa2@example.com.json"]
+        assert json.loads(zf.read("cpa2@example.com.json").decode("utf-8"))["account_id"] == "acct-2"
+
+    # 3) 有 AT 没 RT：没有可靠判别就不许兜底，跳过并说明原因
+    with pytest.raises(ValueError, match="缺 refresh_token"):
+        export_formats.render_cpa_download([clean_db.get_registered("imported@example.com")])
+
+    # 4) Sub2API JSON -> sub2api-data v1
+    sblob, sfname, smime, scnt, sskip = export_formats.render_sub2api_download([
+        clean_db.get_registered("cpa1@example.com"),
+        clean_db.get_registered("cpa2@example.com"),
+    ])
+    assert sfname == "sub2api_data.json"
+    assert smime == "application/json; charset=utf-8"
+    assert scnt == 2
+    assert sskip == []
+    sdoc = json.loads(sblob.decode("utf-8"))
+    assert sdoc["type"] == "sub2api-data"
+    assert sdoc["version"] == 1
+    assert len(sdoc["accounts"]) == 2
+    assert sdoc["accounts"][0]["credentials"]["chatgpt_account_id"] == "acct-1"
+    assert sdoc["accounts"][0]["credentials"]["access_token"] == codex_at1
+    assert sdoc["accounts"][0]["credentials"]["token_type"] == "Bearer"
+    assert sdoc["accounts"][0]["group_ids"] == [2]
+
+    # 5) 全部刷不动 -> ValueError 聚合原因
+    with pytest.raises(ValueError, match="rt-dead"):
+        export_formats.render_cpa_download([clean_db.get_registered("bad-rt@example.com")])
+
+    # 6) FastAPI /api/registered/export endpoint
+    monkeypatch.setattr(app_module, "ADMIN_PASSWORD", "")
+    app_module._AUTH_FAILED_TIMES.clear()
+    client = TestClient(app_module.app)
+
+    r_single = client.post("/api/registered/export", json={"format": "cpa_json", "emails": ["cpa1@example.com"]})
+    assert r_single.status_code == 200
+    assert r_single.json()["filename"] == "cpa1@example.com.json"
+    assert r_single.json()["count"] == 1
+    assert r_single.json()["skipped"] == []
+    assert json.loads(base64.b64decode(r_single.json()["b64"]).decode("utf-8"))["email"] == "cpa1@example.com"
+
+    r_sub2 = client.post("/api/registered/export", json={"format": "sub2api_json", "emails": ["cpa1@example.com"]})
+    assert r_sub2.status_code == 200
+    assert r_sub2.json()["filename"] == "cpa1@example.com_sub2api.json"
+    assert json.loads(base64.b64decode(r_sub2.json()["b64"]).decode("utf-8"))["type"] == "sub2api-data"
+
+    # 部分失败：skipped 随响应带回
+    r_partial = client.post(
+        "/api/registered/export",
+        json={"format": "cpa_json", "emails": ["cpa1@example.com", "empty-at@example.com"]},
+    )
+    assert r_partial.status_code == 200
+    assert r_partial.json()["count"] == 1
+    assert [s["email"] for s in r_partial.json()["skipped"]] == ["empty-at@example.com"]
+
+    r_empty = client.post("/api/registered/export", json={"format": "cpa_json", "emails": ["empty-at@example.com"]})
+    assert r_empty.status_code == 400

@@ -351,6 +351,8 @@ class TestExportHelpers:
             "email_pw_2fa_relay",
             "at_proxy",
             "session_json",
+            "cpa_json",
+            "sub2api_json",
         ]
 
     def test_at_proxy_rendering(self):

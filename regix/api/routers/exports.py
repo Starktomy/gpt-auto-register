@@ -50,9 +50,16 @@ def api_export_registered(req: ExportRegisteredReq):
         "emails": [(row.get("email") or "") for row in rows],
     }
     if fmt.mode == "download":
-        blob = export_formats.render_bytes(rows, fmt)
+        try:
+            blob, dl_filename, dl_mime, dl_count, dl_skipped = export_formats.render_download(rows, fmt)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
         return {
             **base,
+            "filename": dl_filename,
+            "mime": dl_mime,
+            "count": dl_count,
+            "skipped": dl_skipped,
             "b64": base64.b64encode(blob).decode("ascii"),
             "size": len(blob),
         }

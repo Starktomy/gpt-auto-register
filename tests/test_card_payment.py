@@ -244,8 +244,9 @@ def test_confirm_401_remints_sentinel_once(monkeypatch, no_sentinel):
     router = _Router(confirm_status=401)
     with pytest.raises(CardPaymentError) as excinfo:
         _pay(router)
-    # 401 重铸后再 401 才上抛：minted 应该是 2 次
-    assert len(no_sentinel) == 2
+    # 401 重铸后再 401 才上抛。建单步（2026-12-07 起也铸 sentinel）
+    # + confirm + 重铸 = 3 次
+    assert len(no_sentinel) == 3
     assert excinfo.value.code == "checkout_unauthorized"
 
 

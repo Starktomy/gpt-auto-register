@@ -37,10 +37,14 @@ def test_fingerprint_impersonate_values_are_supported_by_curl_cffi():
     assert configured <= set(NATIVE_TARGET_NAMES)
     assert "safari18_4_ios" not in configured
     assert "safari184_ios" in configured
+    # 统一指纹表的 schema：家族无关字段统一命名（ver / os_versions），
+    # 不再是各家族一套（safari_ver / macos_versions / ios_versions / full_ver）。
     assert re.search(
-        r'"impersonate":\s*"safari184_ios",\s*\n\s*"safari_ver":\s*"18\.4"',
+        r'"impersonate":\s*"safari184_ios",\s*"ver":\s*"18\.4"',
         source,
     )
+    for legacy_key in ("safari_ver", "macos_versions", "ios_versions", "full_ver"):
+        assert f'"{legacy_key}"' not in source, f"统一指纹表里不该再有家族私有的 {legacy_key} 键"
 
 
 def test_signup_409_retry_refreshes_device_and_session_state():

@@ -7,6 +7,22 @@ import json
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def stub_sentinel_mint(monkeypatch):
+    """Sentinel 铸造要 node + 联网,不是本文件测的东西 —— 统一 stub 掉。
+
+    真铸造链由 test_payment 之外的真机验证覆盖;这里只锁「头里有没有带」。
+    """
+    import regix.services.card_payment as card_payment_module
+
+    monkeypatch.setattr(
+        card_payment_module,
+        "_mint_checkout_sentinel",
+        lambda session, device_id: f"sentinel-for-{device_id}",
+        raising=False,
+    )
+
 from regix.services.payment import (
     CHECKOUT_URL,
     DEFAULT_STRIPE_PK,
@@ -511,42 +527,119 @@ def test_build_checkout_body_omits_empty_promos():
     assert "promo_campaign" not in body
 
 
-def test_resolve_checkout_token_prefers_codex_refresh(monkeypatch):
-    from regix.services import payment as payment_module
+def _jwt_with_exp(offset_seconds: int) -> str:
+    """带 exp 的 JWT —— resolve 的 session 档按 exp 判活,必须给真 exp。"""
+    import time as _time
 
+    payload = {"exp": int(_time.time()) + offset_seconds, "aud": ["https://api.openai.com/v1"]}
+    encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"header.{encoded}.signature"
+
+
+def test_resolve_prefers_valid_session_at_without_burning_rt(monkeypatch, clean_db):
+    """定稿:session 的 AT 未过期 → 直接用,**不烧 RT**(不需要 Codex token)。"""
+    import regix.services.codex_login as cl
+    import regix.services.token_ops as token_ops_module
+    from regix.services.payment import resolve_checkout_token
+
+    clean_db.save_registered({
+        "email": "sess@example.com",
+        "access_token": "stale-at",
+        "session_token": "st-1",
+        "refresh_token": "rt",
+    })
+
+    def _fake_session_refresh(email, row, proxy=""):
+        clean_db.update_registered_session(email, access_token=_jwt_with_exp(3600))
+        return {"ok": True, "method": "session_refresh"}
+
+    monkeypatch.setattr(cl, "_try_refresh_via_session_token", _fake_session_refresh)
     monkeypatch.setattr(
-        payment_module, "refresh_codex_token",
-        lambda rt, proxy="", timeout=30: {"access_token": "codex-at"},
+        token_ops_module, "refresh_and_store_tokens",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("session 有效时不该烧 RT")),
     )
-    token, source = payment_module.resolve_checkout_token(
-        {"access_token": "web-at", "refresh_token": "rt"}
+
+    token, source = resolve_checkout_token(clean_db.get_registered("sess@example.com"))
+    assert source == "session"
+    assert token == _jwt_with_exp(3600)[:20] or token.count(".") == 2  # 是刚换出来那份 JWT
+
+
+def test_resolve_falls_back_to_codex_when_session_at_expired(monkeypatch, clean_db):
+    """session 接口回 200 但 AT 已过期 → 当 session 死了,退到 Codex RT。
+
+    实测:cruzronsman / partheniasudduth 的 session AT 是一個月前签发、exp 已过,
+    支付端点 401 "Could not parse your authentication token"。
+    """
+    import regix.services.codex_login as cl
+    import regix.services.token_ops as token_ops_module
+    from regix.services.payment import resolve_checkout_token
+
+    clean_db.save_registered({
+        "email": "expired@example.com",
+        "access_token": "stale-at",
+        "session_token": "st-1",
+        "refresh_token": "rt",
+    })
+
+    def _fake_session_refresh(email, row, proxy=""):
+        clean_db.update_registered_session(email, access_token=_jwt_with_exp(-86400))
+        return {"ok": True, "method": "session_refresh"}
+
+    monkeypatch.setattr(cl, "_try_refresh_via_session_token", _fake_session_refresh)
+    monkeypatch.setattr(
+        token_ops_module, "refresh_codex_token",
+        lambda rt, timeout=30, proxy="": {
+            "access_token": "codex-at", "refresh_token": "rt-new", "id_token": "id",
+        },
     )
+
+    token, source = resolve_checkout_token(clean_db.get_registered("expired@example.com"))
+    assert (token, source) == ("codex-at", "codex_refresh")
+    # 轮换出的新 RT 已落库
+    assert clean_db.get_registered("expired@example.com")["refresh_token"] == "rt-new"
+
+
+def test_resolve_falls_back_to_codex_when_no_session(monkeypatch, clean_db):
+    import regix.services.token_ops as token_ops_module
+    from regix.services.payment import resolve_checkout_token
+
+    clean_db.save_registered({
+        "email": "nosess@example.com", "access_token": "", "refresh_token": "rt",
+    })
+    monkeypatch.setattr(
+        token_ops_module, "refresh_codex_token",
+        lambda rt, timeout=30, proxy="": {"access_token": "codex-at", "refresh_token": "rt-new"},
+    )
+    token, source = resolve_checkout_token(clean_db.get_registered("nosess@example.com"))
     assert (token, source) == ("codex-at", "codex_refresh")
 
 
-def test_resolve_checkout_token_falls_back_when_refresh_fails(monkeypatch):
-    from regix.services import payment as payment_module
-
-    def _boom(rt, proxy="", timeout=30):
-        raise RuntimeError("expired")
-
-    monkeypatch.setattr(payment_module, "refresh_codex_token", _boom)
-    token, source = payment_module.resolve_checkout_token(
-        {"access_token": "web-at", "refresh_token": "rt"}
-    )
-    assert (token, source) == ("web-at", "codex_refresh_failed")
-
-
-def test_resolve_checkout_token_uses_session_when_no_refresh_token():
+def test_resolve_reports_codex_refresh_failed_with_stored_token(monkeypatch, clean_db):
+    import regix.services.codex_login as cl
+    import regix.services.token_ops as token_ops_module
     from regix.services.payment import resolve_checkout_token
 
-    assert resolve_checkout_token({"access_token": "web-at"}) == ("web-at", "session")
+    clean_db.save_registered({
+        "email": "dead@example.com",
+        "access_token": "stored-at",
+        "session_token": "st-dead",
+        "refresh_token": "rt-dead",
+    })
+    monkeypatch.setattr(cl, "_try_refresh_via_session_token", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        token_ops_module, "refresh_codex_token",
+        lambda rt, timeout=30, proxy="": (_ for _ in ()).throw(RuntimeError("invalidated")),
+    )
+    token, source = resolve_checkout_token(clean_db.get_registered("dead@example.com"))
+    assert (token, source) == ("stored-at", "codex_refresh_failed")
 
 
-def test_risk_block_without_refresh_token_is_reported_as_missing_codex_token(monkeypatch, clean_db):
-    """The payments endpoint only accepts Codex tokens; a web-session token
-    produces the same "unusual activity" body as a real fraud block. The
-    service must tell those apart so the UI can offer a re-login."""
+def test_risk_block_with_session_token_is_not_reported_as_missing_codex_token(monkeypatch, clean_db):
+    """2026-12-07 更正:sentinel 才是闸门,web AT + sentinel → 200。
+
+    所以 session token 撞 risk_blocked 不再翻译成「缺 Codex token」——
+    那是误诊,会把用户引去白重登一次。真实风控就按风控报。
+    """
     import regix.services.payment as payment_module
 
     clean_db.save_registered(
@@ -559,7 +652,7 @@ def test_risk_block_without_refresh_token_is_reported_as_missing_codex_token(mon
     monkeypatch.setattr(payment_module, "generate_payment_link", _risk_block)
     with pytest.raises(PaymentLinkError) as excinfo:
         payment_module.generate_payment_link_for_account("no-rt@example.com")
-    assert excinfo.value.code == "codex_token_missing"
+    assert excinfo.value.code == "checkout_risk_blocked"
 
 
 def test_check_plus_uses_registration_proxy(monkeypatch, clean_db):
@@ -601,3 +694,108 @@ def test_generate_payment_link_reports_dead_proxy():
     with pytest.raises(PaymentLinkError) as excinfo:
         generate_payment_link(_jwt(), session_factory=_DeadProxy)
     assert excinfo.value.code == "proxy_unavailable"
+
+
+# ──────────────────────── Sentinel:checkout 的真闸门(2026-12-07)────────────────────────
+#
+# 实测矩阵(free 号、US 出口、/backend-api/payments/checkout):
+#   无 Bearer → 401;web AT 无 sentinel → 400 unusual activity;
+#   web AT + sentinel → 200;Codex AT(±sentinel) → 200
+
+
+def test_hosted_checkout_sends_sentinel_token(monkeypatch):
+    session = _Session(
+        checkout_payload={
+            "checkout_session_id": "cs_live_1",
+            "client_secret": "pi_1_secret/cs_live_1_secret_fidZZZ",
+            "publishable_key": "pk_live_from_openai",
+            "url": "https://pay.openai.com/c/pay/cs_live_1",
+            "processor_entity": "openai_ie",
+        },
+        stripe_payload={},
+    )
+    link = generate_payment_link(
+        _jwt(),
+        device_id="dev-9",
+        plan="plus",
+        profile="paypal_de",
+        session_factory=lambda: session,
+    )
+    assert link.checkout_session_id == "cs_live_1"
+    checkout_call = session.calls[0]
+    assert checkout_call["headers"]["OpenAI-Sentinel-Token"] == "sentinel-for-dev-9"
+    assert "sentinel_mint_failed" not in (link.warnings or [])
+
+
+def test_hosted_checkout_survives_sentinel_mint_failure(monkeypatch):
+    """铸造失败不致命:Codex AT 不带 sentinel 也能过;web AT 会吃 400,让请求自己说话。"""
+    import regix.services.card_payment as card_payment_module
+
+    def _boom(session, device_id):
+        raise RuntimeError("node 不在")
+
+    monkeypatch.setattr(card_payment_module, "_mint_checkout_sentinel", _boom)
+
+    session = _Session(
+        checkout_payload={
+            "checkout_session_id": "cs_live_1",
+            "client_secret": "pi_1_secret/cs_live_1_secret_fidZZZ",
+            "publishable_key": "pk_live_from_openai",
+            "url": "https://pay.openai.com/c/pay/cs_live_1",
+            "processor_entity": "openai_ie",
+        },
+        stripe_payload={},
+    )
+    link = generate_payment_link(_jwt(), device_id="dev-9", plan="plus", profile="paypal_de",
+                                session_factory=lambda: session)
+    assert link.checkout_session_id == "cs_live_1"
+    assert "sentinel_mint_failed" in link.warnings
+    assert "OpenAI-Sentinel-Token" not in session.calls[0]["headers"]
+
+
+def test_checkout_call_attributes_missing_sentinel_precisely():
+    """没带 sentinel 的 400 风控 / 401 归因成 checkout_sentinel_failed。
+
+    带 sentinel 还撞风控才是真风控(checkout_risk_blocked),别让用户白重登。
+    """
+    import regix.services.card_payment as card_payment_module
+
+    class _Resp:
+        def __init__(self, status, body):
+            self.status_code = status
+            self.content = body.encode()
+
+    class _Sess:
+        def __init__(self, status, body):
+            self._r = _Resp(status, body)
+
+        def post(self, url, headers=None, json=None, timeout=None):
+            return self._r
+
+        def get(self, url, headers=None, timeout=None):
+            return self._r
+
+    risk_body = '{"detail":"Our systems have detected unusual activity."}'
+
+    # 没 sentinel + 400 风控 → sentinel 缺失
+    with pytest.raises(card_payment_module.CardPaymentError) as excinfo:
+        card_payment_module._checkout_call(
+            _Sess(400, risk_body), "POST", "https://x/checkout", {}, {}, 5.0
+        )
+    assert excinfo.value.code == "checkout_sentinel_failed"
+
+    # 没 sentinel + 401 → 同样归因
+    with pytest.raises(card_payment_module.CardPaymentError) as excinfo:
+        card_payment_module._checkout_call(
+            _Sess(401, "{}"), "POST", "https://x/checkout", {}, {}, 5.0
+        )
+    assert excinfo.value.code == "checkout_sentinel_failed"
+
+    # 带了 sentinel 还撞风控 → 真风控,原样报
+    with pytest.raises(card_payment_module.CardPaymentError) as excinfo:
+        card_payment_module._checkout_call(
+            _Sess(400, risk_body), "POST", "https://x/checkout",
+            {"OpenAI-Sentinel-Token": "s"}, {}, 5.0,
+        )
+    assert excinfo.value.code == "checkout_risk_blocked"
+

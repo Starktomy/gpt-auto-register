@@ -117,6 +117,7 @@ def test_pick_proxy_exhausts_only_when_pool_is_full(clean_db):
 def test_run_exports_persists_rotated_refresh_token(clean_db, monkeypatch):
     """run_exports 的 refresh grant 会轮换 RT —— 轮换值必须当场落库。"""
     import regix.services.exporter as exporter_module
+    import regix.services.token_ops as token_ops_module
 
     clean_db.save_registered(
         {
@@ -125,10 +126,11 @@ def test_run_exports_persists_rotated_refresh_token(clean_db, monkeypatch):
             "refresh_token": "rt-0",
         }
     )
+    # 刷新缝统一在 token_ops（2026-12-07 起全应用唯一实现）
     monkeypatch.setattr(
-        exporter_module,
+        token_ops_module,
         "refresh_codex_token",
-        lambda rt, timeout=None: {
+        lambda rt, timeout=30, proxy="": {
             "access_token": "codex-at-1",
             "refresh_token": "rt-1",
             "id_token": "id-1",

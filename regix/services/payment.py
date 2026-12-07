@@ -31,8 +31,8 @@ from typing import Any, Callable
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
+from regix.fingerprint.generator import pick_impersonate
 from regix.http.client import create_http_session
-from regix.openai.codex_token import refresh_codex_token
 from regix.services.plan_check import normalize_access_token, token_claims
 
 logger = logging.getLogger(__name__)
@@ -189,7 +189,7 @@ def fetch_jinmo_price_reference(
 
     session = None
     try:
-        session = create_http_session(proxy=None, impersonate="chrome110")
+        session = create_http_session(proxy=None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
         url = (
             f"{_JINMO_PRICE_REF_URL}?seats={max(1, int(seats or 1))}"
             f"&plan={quote(plan_key, safe='')}"
@@ -782,7 +782,7 @@ def detect_exit_country(proxy: str = "", timeout_seconds: float = 8.0) -> str:
     country = ""
     session = None
     try:
-        session = create_http_session(proxy=proxy or None, impersonate="chrome110")
+        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
         response = session.get(_EXIT_COUNTRY_URL, timeout=timeout_seconds)
         if 200 <= int(response.status_code) < 300:
             payload = json.loads(bytes(response.content or b"").decode("utf-8", "ignore"))
@@ -825,6 +825,12 @@ def _post_checkout(
     status = int(response.status_code)
     content = bytes(response.content or b"")
     if status in {401, 403}:
+        # 401 细分（2026-12-07）：「Could not parse your authentication token」
+        # 是 AT 过期/不可用的特征（session 死没死看这个，不看 /api/auth/session
+        # 的 200）。报 checkout_token_expired，前端才知道该重登而不是换 IP。
+        detail = content.decode("utf-8", errors="ignore")[:200]
+        if status == 401 and "could not parse" in detail.lower():
+            raise PaymentLinkError("checkout_token_expired", http_status=status, detail=detail)
         raise PaymentLinkError(
             "checkout_unauthorized" if status == 401 else "checkout_forbidden",
             http_status=status,
@@ -922,17 +928,31 @@ def generate_payment_link(
         session = (
             session_factory()
             if session_factory is not None
-            else create_http_session(proxy=proxy or None, impersonate="chrome110")
+            else create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
         )
         try:
+            headers = checkout_headers(
+                token,
+                cookie_header=cookie_header,
+                device_id=device_id,
+            )
+            # Sentinel 是 checkout 的真闸门（2026-12-07 实测：web session AT 不带
+            # sentinel → 400 unusual activity,带上 → 200）。铸造失败不致命：
+            # Codex AT 不带也能过,web AT 会吃 400 —— 日志留痕,让上层报错自己说话。
+            try:
+                from regix.services.card_payment import _mint_checkout_sentinel
+
+                headers["OpenAI-Sentinel-Token"] = _mint_checkout_sentinel(
+                    session, headers["oai-device-id"]
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[payment] sentinel 铸造失败（继续用无 sentinel 的头）: %s", exc)
+                warnings.append("sentinel_mint_failed")
+
             payload = _post_checkout(
                 session,
                 body,
-                checkout_headers(
-                    token,
-                    cookie_header=cookie_header,
-                    device_id=device_id,
-                ),
+                headers,
                 timeout_seconds,
             )
         except PaymentLinkError:
@@ -998,47 +1018,51 @@ def generate_payment_link(
 
 
 def resolve_checkout_token(row: dict, *, proxy: str = "") -> tuple[str, str]:
-    """Pick the access token the checkout endpoint actually accepts.
+    """Pick the access token the checkout endpoint accepts.
 
-    The payments endpoint only accepts an access token minted by the **Codex
-    client**. The token in ``registered.access_token`` comes from the web
-    session endpoint and is rejected with
+    2026-12-07 实测（free 号、US 出口、``/backend-api/payments/checkout``）::
 
-        HTTP 400 {"detail": "Our systems have detected unusual activity. ..."}
+        无 Bearer                     → 401 Access token is missing
+        任何 AT + 无 sentinel          → 400 unusual activity
+        session 现换的 web AT(未过期) + sentinel → 200
+        Codex AT(±sentinel)           → 200
+        session AT 已过期             → 401 "Could not parse your authentication token"
 
-    which reads like an account-level fraud block but is only a token-flavour
-    problem. Measured 2026-11-07: web-session token -> 400, Codex token ->
-    200, on the *same* account.
+    两条定稿结论：
+      1. **sentinel 是必需的参数**（缺它必 400 风控），token 口味是次要的；
+      2. **session 健康的号不需要 Codex token** —— session 现换的 AT 就够。
+         但 ``/api/auth/session`` 回 200 ≠ session 活着：实测两个号回 200，
+         AT 却是一個月前签发、exp 已过 → 401。所以必须校验 exp。
 
-    Returns ``(access_token, source)`` where source is ``codex_refresh``,
-    ``session`` or ``codex_refresh_failed``.
+    取 token 的优先级：
+      ① session 现换 AT（exp 未过）→ 不烧 RT
+      ② Codex refresh（token_ops，轮换落库）→ session 死了/没存过时的唯一路径
+      ③ 库存 access_token → 最后尝试（可能也过期，报错由调用方归因）
+
+    Returns ``(access_token, source)`` where source is ``session`` /
+    ``codex_refresh`` / ``codex_refresh_failed``.
     """
+    email = str((row or {}).get("email") or "")
+
+    # ① session 现换（带 exp 校验）
+    try:
+        from regix.services.codex_login import fresh_session_access_token
+
+        fresh_web = fresh_session_access_token(email, proxy=proxy)
+        if fresh_web:
+            return fresh_web, "session"
+    except Exception as exc:  # noqa: BLE001 - session 档挂了不致命，退下一档
+        logger.warning("[payment] session 换新 web AT 失败，退到 Codex 档: %s", exc)
+
     stored = str((row or {}).get("access_token") or "").strip()
     refresh = str((row or {}).get("refresh_token") or "").strip()
     if refresh:
         try:
-            fresh = refresh_codex_token(refresh, proxy=proxy)
-            token = str(fresh.get("access_token") or "").strip()
-            if token:
-                # The grant rotates the refresh token. Persist it right away:
-                # keeping the old one makes the next refresh fail with
-                # "refresh_token_reused" and the account loses the ability to
-                # mint Codex tokens entirely.
-                new_refresh = str(fresh.get("refresh_token") or "").strip()
-                new_id = str(fresh.get("id_token") or "").strip()
-                try:
-                    from regix.storage import facade as db
+            # 刷新 + 轮换落库统一走 token_ops（落库失败不抛，号先活，日志可见）
+            from regix.services.token_ops import refresh_and_store_tokens
 
-                    db.update_registered_tokens(
-                        str((row or {}).get("email") or ""),
-                        access_token=token,
-                        refresh_token=new_refresh or None,
-                        id_token=new_id or None,
-                    )
-                except Exception as exc:  # noqa: BLE001 - never block the link
-                    logger.warning("[payment] 新 token 落库失败: %s", exc)
-                return token, "codex_refresh"
-            logger.warning("[payment] Codex token 刷新返回里没有 access_token")
+            fresh = refresh_and_store_tokens(email, refresh, proxy=proxy)
+            return str(fresh["access_token"]), "codex_refresh"
         except Exception as exc:  # noqa: BLE001 - fall back to the stored token
             logger.warning("[payment] Codex token 刷新失败，改用库里的 access_token: %s", exc)
             return stored, "codex_refresh_failed"
@@ -1105,9 +1129,20 @@ def generate_short_payment_link(
         session = (
             session_factory()
             if session_factory is not None
-            else create_http_session(proxy=proxy or None, impersonate="chrome110")
+            else create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
         )
         headers = card_checkout_headers(token, cookie_header=cookie_header, device_id=device_id)
+        # Sentinel 是 checkout 的真闸门（2026-12-07 实测：web session AT 不带
+        # sentinel → 400 unusual activity,带上 → 200）。铸造失败不致命：
+        # Codex AT 不带也能过,web AT 会吃 400 —— 报错由 _checkout_call 自己抛。
+        try:
+            from regix.services.card_payment import _mint_checkout_sentinel
+
+            headers["OpenAI-Sentinel-Token"] = _mint_checkout_sentinel(
+                session, headers["oai-device-id"]
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[payment] 短链 sentinel 铸造失败（继续用无 sentinel 的头）: %s", exc)
         body = build_custom_checkout_body(
             plan_name=plan_name,
             country=resolved.country,
@@ -1376,15 +1411,13 @@ def generate_payment_link_for_account(
                     timeout_seconds=timeout_seconds,
                 )
         except PaymentLinkError as exc:
-            # 把「token 用错了」从「账号被风控」里拆出来，否则用户看到的是
-            # "unusual activity"，会以为是号废了。
-            if exc.code == "checkout_risk_blocked" and token_source == "session":
-                raise PaymentLinkError(
-                    "codex_token_missing",
-                    http_status=exc.http_status,
-                    detail=exc.detail,
-                ) from exc
-            if exc.code == "checkout_risk_blocked" and token_source == "codex_refresh_failed":
+            # Codex 兜底刷新失败时用的库存 token 大概率也是死的 —— 把这类错从
+            # 风控/401 里拆出来，前端才能提示「重登」。
+            # session 源（exp 校验过的 web AT）是正常路径，它的错原样报：
+            # risk_blocked 就是真风控，token_expired 就是 session 该重登。
+            if token_source == "codex_refresh_failed" and exc.code in {
+                "checkout_risk_blocked", "checkout_unauthorized", "checkout_token_expired",
+            }:
                 raise PaymentLinkError(
                     "codex_token_refresh_failed",
                     http_status=exc.http_status,

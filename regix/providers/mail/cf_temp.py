@@ -106,7 +106,9 @@ class CFTempEmailProvider(MailProvider):
         else:
             try:
                 from curl_cffi.requests import Session as CffiSession
-                self._session = CffiSession(impersonate="chrome136")
+                from regix.fingerprint.generator import pick_impersonate
+
+                self._session = CffiSession(impersonate=pick_impersonate("chrome", prefer="chrome136"))
                 self._session.trust_env = False
             except ImportError:
                 self._session = None

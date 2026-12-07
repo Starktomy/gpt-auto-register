@@ -264,7 +264,15 @@ async function doExport(fmt) {
     exportedEmails.value = (r.emails || []).filter(Boolean)
     if (r.mode === 'download') {
       saveBlob(b64ToBytes(r.b64), r.filename, r.mime)
-      ElMessage.success(`已下载 ${r.filename}（${r.count} 个号）`)
+      const skipped = r.skipped || []
+      if (skipped.length) {
+        ElMessage.warning(
+          `已下载 ${r.filename}（${r.count} 个号），${skipped.length} 个跳过（Codex token 刷新失败）：` +
+          skipped.map((s) => s.email).join('、')
+        )
+      } else {
+        ElMessage.success(`已下载 ${r.filename}（${r.count} 个号）`)
+      }
       return
     }
     exportText.value = r.text || ''
@@ -274,6 +282,30 @@ async function doExport(fmt) {
     exportVisible.value = true
   } catch (e) { ElMessage.error('导出失败: ' + getErrorMessage(e)) }
   finally { exporting.value = false }
+}
+
+async function exportOne(row, formatId) {
+  if (!row?.email) return
+  exporting.value = true
+  try {
+    const r = await exportRegistered({ format: formatId, emails: [row.email] })
+    if (r.mode === 'download') {
+      saveBlob(b64ToBytes(r.b64), r.filename, r.mime)
+      const skipped = r.skipped || []
+      if (skipped.length) {
+        ElMessage.error(`${row.email} 导出失败：${skipped[0]?.reason || 'Codex token 刷新失败'}`)
+        return
+      }
+      ElMessage.success(`已导出 ${r.filename}`)
+      return
+    }
+    saveBlob(r.text || '', r.filename || 'export.txt', 'text/plain;charset=utf-8')
+    ElMessage.success(`已导出 ${r.filename || 'export.txt'}`)
+  } catch (e) {
+    ElMessage.error('导出失败: ' + getErrorMessage(e))
+  } finally {
+    exporting.value = false
+  }
 }
 
 function b64ToBytes(b64) {
@@ -573,7 +605,7 @@ onDeactivated(() => {
             <el-dropdown-menu>
               <el-dropdown-item
                 v-for="f in exportFormats" :key="f.id" :command="f"
-                :divided="f.mode === 'download' && f.id === 'cpa'"
+                :divided="f.mode === 'download' && f.id === 'cpa_json'"
               >
                 {{ f.label }}
                 <span v-if="f.note" class="hint" style="margin-left: 6px">{{ f.note }}</span>
@@ -706,7 +738,13 @@ onDeactivated(() => {
                   <el-dropdown-item v-if="row.totp_secret" :disabled="disabling2fa === row.email" @click="disable2fa(row)">
                     关闭 2FA
                   </el-dropdown-item>
-                  <el-dropdown-item divided :disabled="pushingPanel === row.email" @click="pushToPanel(row)">
+                  <el-dropdown-item divided @click="exportOne(row, 'cpa_json')">
+                    导出 CPA JSON
+                  </el-dropdown-item>
+                  <el-dropdown-item @click="exportOne(row, 'sub2api_json')">
+                    导出 Sub2API JSON
+                  </el-dropdown-item>
+                  <el-dropdown-item :disabled="pushingPanel === row.email" @click="pushToPanel(row)">
                     推送到 CPA / SUB2API
                   </el-dropdown-item>
                   <el-dropdown-item @click="toggleAbnormal(row)">

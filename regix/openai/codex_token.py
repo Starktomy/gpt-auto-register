@@ -22,6 +22,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from regix.fingerprint.generator import pick_impersonate
+
 logger = logging.getLogger(__name__)
 
 OPENAI_TOKEN_ENDPOINT = "https://auth.openai.com/oauth/token"
@@ -71,7 +73,7 @@ def refresh_codex_token(
         "data": body,
         "verify": False,
         "timeout": timeout,
-        "impersonate": "chrome110",
+        "impersonate": pick_impersonate("chrome", prefer="chrome110"),
     }
     if proxy:
         kwargs["proxies"] = {"https": proxy, "http": proxy}

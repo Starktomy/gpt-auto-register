@@ -32,10 +32,9 @@ logger = logging.getLogger(__name__)
 # OpenAI / Codex 常量（实现在 regix.openai.codex_token，这里转发以便既有调用方继续用）
 from regix.openai.codex_token import (  # noqa: E402
     CODEX_CLIENT_ID,
-    CODEX_SCOPE,
-    OPENAI_TOKEN_ENDPOINT,
-    refresh_codex_token as _refresh_codex_token,
 )
+from regix.fingerprint.generator import pick_impersonate  # noqa: E402
+from regix.services.token_ops import refresh_and_store_tokens  # noqa: E402
 
 # 默认值
 DEFAULT_TIMEOUT = 30
@@ -131,15 +130,9 @@ def _import_cffi_mime():
 
 
 # ──────────────────────── 核心：刷新 Codex access_token ────────────────────────
-
-
-def refresh_codex_token(refresh_token: str, *, timeout: int = DEFAULT_TIMEOUT) -> dict:
-    """用 Codex refresh_token 换一组新的 access_token / id_token / refresh_token(滚动)。
-
-    实现在 :mod:`regix.openai.codex_token`（支付链接那条链也要用），
-    这里保留原名以兼容既有调用方。
-    """
-    return _refresh_codex_token(refresh_token, timeout=timeout)
+# 2026-12-07 起刷新统一走 regix.services.token_ops.refresh_and_store_tokens
+# （刷 + 轮换落库一体）。这里的旧包装层 refresh_codex_token 已删除 ——
+# 生产代码四个调用方全部迁移，要直接刷不存用 regix.openai.codex_token。
 
 # ──────────────────────── CPA：生成 token JSON ────────────────────────
 
@@ -322,7 +315,7 @@ def export_to_cpa(cred: dict, cfg: dict, *,
                 proxies=None,
                 verify=False,
                 timeout=timeout,
-                impersonate="chrome110",
+                impersonate=pick_impersonate("chrome", prefer="chrome110"),
             )
             # 详细日志：HTTP 状态 + 响应体
             try:
@@ -483,7 +476,7 @@ def export_to_sub2api(cred: dict, cfg: dict, *,
                 proxies=None,
                 verify=False,
                 timeout=timeout,
-                impersonate="chrome110",
+                impersonate=pick_impersonate("chrome", prefer="chrome110"),
             )
             if resp.status_code in (200, 201):
                 new_id = ""
@@ -551,7 +544,7 @@ def test_cpa(cfg: dict) -> dict:
         proxies=None,
         verify=False,
         timeout=timeout,
-        impersonate="chrome110",
+        impersonate=pick_impersonate("chrome", prefer="chrome110"),
     )
     if resp.status_code in (200, 201, 204):
         return {"ok": True, "message": f"CPA 连通正常 + 密钥有效 (HTTP {resp.status_code})"}
@@ -591,7 +584,7 @@ def test_sub2api(cfg: dict) -> dict:
         proxies=None,
         verify=False,
         timeout=timeout,
-        impersonate="chrome110",
+        impersonate=pick_impersonate("chrome", prefer="chrome110"),
     )
     if resp.status_code in (200, 201):
         return {"ok": True, "message": f"SUB2API 连通正常 (HTTP {resp.status_code})"}
@@ -630,32 +623,19 @@ def run_exports(cred: dict, *,
     try:
         log("[exporter] 用 refresh_token 换新的 Codex access_token...", "info")
         proxy_url = str(cred.get("proxy") or (cred.get("extra") or {}).get("proxy") or "").strip()
-        if proxy_url:
-            fresh = refresh_codex_token(cred.get("refresh_token", ""), proxy=proxy_url)
-        else:
-            fresh = refresh_codex_token(cred.get("refresh_token", ""))
-        # ⚠️ refresh grant 会**轮换** refresh_token：旧 RT 当场作废。
-        #    任何刷新方都必须立刻把新 token 落库（AGENTS.md 2.13 的口径，
-        #    payment.py 那条链是这么做的；这里以前漏了 —— 导出一次，
-        #    库里存的 RT 就变成 refresh_token_reused 的死 token，
-        #    下次生成支付链接直接 codex_token_refresh_failed）。
-        try:
-            from regix.storage import facade as db
-
-            db.update_registered_tokens(
-                str(cred.get("email") or ""),
-                access_token=str(fresh.get("access_token") or ""),
-                refresh_token=str(fresh.get("refresh_token") or "") or None,
-                id_token=str(fresh.get("id_token") or "") or None,
-            )
-            log("[exporter] 轮换后的 refresh_token 已落库", "ok")
-        except Exception as exc:  # noqa: BLE001 - 落库失败不阻断导出，但必须让人看见
-            log(f"[exporter] ⚠️ 新 token 落库失败（库里仍是旧 RT，下次刷新可能报 reused）: {exc}", "warn")
+        # 刷新 + 轮换落库统一走 token_ops —— 以前这里自己落库还漏过一次
+        # （导出一次库里就变死 RT，下次支付链接直接 codex_token_refresh_failed）。
+        fresh = refresh_and_store_tokens(
+            str(cred.get("email") or ""),
+            str(cred.get("refresh_token") or ""),
+            proxy=proxy_url,
+            log_fn=log,
+        )
         cred = {
             **cred,
             "access_token":  fresh["access_token"],
-            "refresh_token": fresh.get("refresh_token") or cred.get("refresh_token"),
-            "id_token":      fresh.get("id_token") or cred.get("id_token", ""),
+            "refresh_token": fresh["refresh_token"] or cred.get("refresh_token"),
+            "id_token":      fresh["id_token"] or cred.get("id_token", ""),
         }
         log(
             f"[exporter] ✅ Codex token 刷新成功 "

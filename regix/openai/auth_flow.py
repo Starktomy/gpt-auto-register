@@ -5,7 +5,7 @@ import os
 from typing import Any, Optional
 
 from regix.config import Config
-from regix.fingerprint.generator import generate_fingerprint
+from regix.fingerprint.generator import filter_alive_impersonates, generate_fingerprint
 from regix.http.client import create_http_session
 
 from .models import AuthResult
@@ -39,6 +39,7 @@ class AuthFlow(
         on_password: Optional[Any] = None,
         on_session_ready: Optional[Any] = None,
         account_callback: Optional[Any] = None,
+        fingerprint: Optional[dict] = None,
     ):
         # 本次流程专属的配置覆盖（WEBUI_ALLOW_LOGIN / OTP_TIMEOUT / OAuth 开关等）。
         # ⚠️ 以前 registrar 是直接写 os.environ 再在 finally 里还原的，
@@ -48,12 +49,23 @@ class AuthFlow(
         self._env_overrides = dict(env_overrides or {})
         self.config = config
         self._country_code = ""  # IP 地理国家码，check_proxy() 时填充
-        self._fingerprint = generate_fingerprint()  # 先生成默认指纹
+        # 指纹粘性（2026-12-07）：调用方传了 fingerprint 就沿用（同一身份反复
+        # 登录才像真人），没传才随机生成。整份 dict 原样接管 —— TLS/UA/CH/
+        # 屏幕/语言/时区/navigator 必须整套一致，混搭是 CF 必杀特征。
+        self._fingerprint = dict(fingerprint) if isinstance(fingerprint, dict) and fingerprint.get("impersonate") else generate_fingerprint()
         self._ua = self._fingerprint["user_agent"]
-        self._impersonate_candidates = self._fingerprint.get(
+        # 死指纹在入口就剔除 —— 这个兜底列表是手写的，不经过版本表的过滤，
+        # 以后翻新时别把地雷带回来（生成器侧已有同名过滤，这里是第二道闸）。
+        raw_candidates = self._fingerprint.get(
             "fallback_impersonates",
             [self._fingerprint["impersonate"], "safari17_0", "safari15_5"],
         )
+        self._impersonate_candidates = filter_alive_impersonates(raw_candidates)
+        if not self._impersonate_candidates:
+            raise RuntimeError(
+                f"候选指纹全部被 CF 拉黑: {raw_candidates} —— "
+                f"请更新 regix/fingerprint/generator.py 的版本表后重试"
+            )
         self._impersonate_idx = 0
         self.session = create_http_session(
             proxy=config.proxy,

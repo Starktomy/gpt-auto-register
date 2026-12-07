@@ -8,28 +8,189 @@
   - Accept-Language
   - browser_type 标识（mac_safari / ios_safari / chrome / firefox）
   - fallback_impersonates 同家族回退列表
+
+所有可用指纹版本统一登记在 _FINGERPRINTS 一张表里（含散装调用点在用的
+chrome110/136、safari17_0/15_5），死指纹在 DEAD_IMPERSONATES 黑名单里，
+加载期整表过滤 + create_http_session 闸口双重拦截。
 """
 from __future__ import annotations
 
+import logging
 import random
 
+_logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
-# macOS Safari（保留原有）
+# 死指纹黑名单 —— CF 已拉黑的 curl_cffi impersonate，全应用禁止建会话。
+#
+# 2026-12-07 实测（chatgpt.com，跨 3 个出口 IP、同代理同导航头）：
+#   safari260 / safari260_ios            → 3/3 全 403（只发 __cf_bm，无 oai-did）
+#   firefox135 / firefox144 / firefox147  → 3/3 全 403
+#   同一出口换活指纹（chrome150 / safari18_0 / firefox133 / safari2601）3/3 全 200
+#   —— CF 拦的是 curl_cffi 的 TLS 指纹版本，与出口 IP、请求头无关。
+#
+# 指纹是轮替着死的：上一轮实测 safari260 死、firefox144 活；这一轮 firefox144
+# 也死了。所以黑名单要独立于版本表存在 —— 以后 curl_cffi 升级、版本表翻新，
+# 死过的版本加回表里也会在两个闸口被拦下：
+#   ① 本文件对版本表的源头过滤（主指纹 / fallback 都取自这些表）；
+#   ② regix.http.client.create_http_session 对任何带死指纹的建会话直接抛错
+#      （fail fast，别拿着死指纹去烧一整轮登录/OTP）。
 # ---------------------------------------------------------------------------
-_SAFARI_VERSIONS = [
-    {
-        "impersonate": "safari18_0",
-        "safari_ver": "18.0",
-        "webkit_ver": "605.1.15",
-        "macos_versions": ["10_15_7"],  # Apple 从 macOS 11 起冻结 UA 中的版本号
-    },
-    {
-        "impersonate": "safari260",
-        "safari_ver": "26.0",
-        "webkit_ver": "605.1.15",
-        "macos_versions": ["10_15_7"],  # macOS Tahoe，UA 仍冻结为 10_15_7
-    },
+DEAD_IMPERSONATES: frozenset[str] = frozenset({
+    "safari260",
+    "safari260_ios",
+    "firefox135",
+    "firefox144",
+    "firefox147",
+})
+
+# 运行期封禁（fingerprint_bans 表同步进来）：warmup 撞 403 自动累积，阈值到了
+# 全局封。进程启动时由 storage.fingerprints.sync_bans_to_registry() 装载。
+_RUNTIME_BANS: set[str] = set()
+
+
+def impersonate_is_dead(impersonate: str) -> bool:
+    """该 impersonate 是否已被 CF 拉黑（禁止用于任何新会话）。
+
+    两层：静态 DEAD_IMPERSONATES（人工验证的地板）+ 运行期注册表
+    （fingerprint_bans 表同步进来的自动封禁，见 storage/fingerprints.py）。
+    """
+    imp = str(impersonate or "").strip()
+    return imp in DEAD_IMPERSONATES or imp in _RUNTIME_BANS
+
+
+def add_runtime_ban(impersonate: str) -> None:
+    """运行期封禁一个指纹（fingerprint_bans 表同步进来）。"""
+    imp = str(impersonate or "").strip()
+    if imp:
+        _RUNTIME_BANS.add(imp)
+
+
+def remove_runtime_ban(impersonate: str) -> None:
+    _RUNTIME_BANS.discard(str(impersonate or "").strip())
+
+
+def reset_runtime_bans(impersonates) -> None:
+    """整体替换运行期封禁集合（进程启动时从 DB 装载）。"""
+    _RUNTIME_BANS.clear()
+    _RUNTIME_BANS.update(str(i or "").strip() for i in (impersonates or []) if str(i or "").strip())
+
+
+def runtime_bans() -> frozenset[str]:
+    return frozenset(_RUNTIME_BANS)
+
+
+def filter_alive_impersonates(candidates) -> list[str]:
+    """按原顺序剔除死指纹。全灭时返回空列表，由调用方显式兜底。"""
+    return [c for c in (candidates or []) if not impersonate_is_dead(c)]
+
+
+# ---------------------------------------------------------------------------
+# 统一指纹表 —— 全应用唯一的 impersonate 版本登记处
+#
+# 以前是四张异构表（_SAFARI_VERSIONS / _IOS_SAFARI_VERSIONS / _CHROME_VERSIONS /
+# _FIREFOX_VERSIONS，各一套 schema）外加散装硬编码（chrome110 写死在 payment /
+# codex_token / plan_check / two_factor，chrome136 写死在 password_change，
+# safari17_0 / safari15_5 写死在 auth_flow 兜底）—— 加一个版本要改五处，
+# 黑名单要滤四张表。现在全部归到这一张表里，散装调用点保留字符串但享受同一套
+# 黑名单闸口（create_http_session）。
+#
+# schema（家族无关字段统一命名；家族特有字段按需携带、缺省即不发送）：
+#   browser_type   mac_safari / ios_safari / chrome / firefox
+#   impersonate   curl_cffi 的 TLS 目标名（全表唯一键）
+#   ver           UA 里的版本号：Safari→Version/、Chrome→Chrome/、
+#                 Firefox→rv: 与 Firefox/
+#   webkit_ver    Safari 家族的 AppleWebKit 版本
+#   os_versions   Safari 家族的 OS 版本池（mac 冻结 10_15_7；ios 18_x）
+#   sec_ch_ua     Chrome 的 sec-ch-ua 预存值。⚠️ GREASE 品牌顺序随版本变化，
+#                 不能自己拼 —— 146/150 沿用登记值，110/136 取自 curl_cffi
+#                 实发头（本地回显抓包）。110/136 不带 full_version_list
+#                 （curl_cffi 实发也没有），保持真实 Chrome 的行为。
+#
+# 存活纪律：新指纹必须先过 chatgpt.com 实测（多出口、判据是 oai-did 不只是
+# HTTP 200）才能进表；死掉的换成活版本并登记进 DEAD_IMPERSONATES。
+# 表在模块加载时整表过一遍黑名单 —— 以后 curl_cffi 升级把死版本带回来也
+# 进不了候选池；create_http_session 是第二道闸。
+# ---------------------------------------------------------------------------
+_FINGERPRINTS: list[dict] = [
+    # ── macOS Safari（Apple 从 macOS 11 起冻结 UA 里的版本号 → 恒为 10_15_7）──
+    # safari260（26.0）已被 CF 拉黑（黑名单），同代活指纹是 safari2601（26.0.1）。
+    {"browser_type": "mac_safari", "impersonate": "safari15_5", "ver": "15.5",
+     "webkit_ver": "605.1.15", "os_versions": ["10_15_7"]},
+    {"browser_type": "mac_safari", "impersonate": "safari17_0", "ver": "17.0",
+     "webkit_ver": "605.1.15", "os_versions": ["10_15_7"]},
+    {"browser_type": "mac_safari", "impersonate": "safari18_0", "ver": "18.0",
+     "webkit_ver": "605.1.15", "os_versions": ["10_15_7"]},
+    {"browser_type": "mac_safari", "impersonate": "safari2601", "ver": "26.0.1",
+     "webkit_ver": "605.1.15", "os_versions": ["10_15_7"]},   # macOS Tahoe
+    # ── iOS Safari ──
+    # ⚠️ curl_cffi 命名规则是「无下划线的版本号」：safari18_4_ios 不存在，正确
+    #    写法是 safari184_ios。写错的话 curl_cffi 直接抛 not supported，整轮全废。
+    # safari260_ios 已进黑名单（CF 拉黑，且 curl_cffi 没有 2601 的 iOS 对应版）。
+    {"browser_type": "ios_safari", "impersonate": "safari18_0_ios", "ver": "18.0",
+     "webkit_ver": "605.1.15", "os_versions": ["18_0", "18_1", "18_1_1"]},
+    {"browser_type": "ios_safari", "impersonate": "safari184_ios", "ver": "18.4",
+     "webkit_ver": "605.1.15", "os_versions": ["18_4", "18_4_1"]},
+    # ── Chrome (Windows) ──
+    {"browser_type": "chrome", "impersonate": "chrome110", "ver": "110.0.0.0",
+     "sec_ch_ua": '"Chromium";v="110", "Not A(Brand";v="24", "Google Chrome";v="110"'},
+    {"browser_type": "chrome", "impersonate": "chrome136", "ver": "136.0.0.0",
+     "sec_ch_ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"'},
+    {"browser_type": "chrome", "impersonate": "chrome146", "ver": "146.0.0.0",
+     "sec_ch_ua": '"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"',
+     "sec_ch_ua_full_version_list": '"Chromium";v="146.0.0.0", "Not-A.Brand";v="24.0.0.0", "Google Chrome";v="146.0.0.0"'},
+    {"browser_type": "chrome", "impersonate": "chrome150", "ver": "150.0.0.0",
+     "sec_ch_ua": '"Not;A=Brand";v="8", "Chromium";v="150", "Google Chrome";v="150"',
+     "sec_ch_ua_full_version_list": '"Not;A=Brand";v="8.0.0.0", "Chromium";v="150.0.0.0", "Google Chrome";v="150.0.0.0"'},
+    # ── Firefox (Windows) ──
+    # 2026-12-07 实测后 firefox 家族仅剩这一条活（135/144/147 全灭、curl_cffi
+    # 泛型 firefox 也是 147 的死 TLS）。单条意味着家族内无候选可换 —— 403 时
+    # _rotate 返回 False，warmup 重试退回「同指纹换出口」路径（见 protocol.py）。
+    # curl_cffi 出了新版本先实测（多出口看 oai-did）再往这里加第二条。
+    {"browser_type": "firefox", "impersonate": "firefox133", "ver": "133.0"},
 ]
+
+# ── 源头闸口：整表过黑名单，之后主指纹与 fallback 都只从 FINGERPRINTS 出 ──
+FINGERPRINTS: list[dict] = [e for e in _FINGERPRINTS if not impersonate_is_dead(e["impersonate"])]
+
+# impersonate → 表项映射（TLS 旋转换 UA / client hints 用，见文件末尾两个函数）
+_ALL_IMPERSONATES: dict[str, dict] = {e["impersonate"]: e for e in FINGERPRINTS}
+
+
+def _family(browser_type: str) -> list[dict]:
+    """按家族取活指纹子集。
+
+    FINGERPRINTS 在加载期已滤过静态黑名单；这里再按**当前**黑名单滤一道 ——
+    运行期封禁（fingerprint_bans）进来之后，抽取和换挡立刻绕开它，不用等重启。
+    """
+    return [
+        e for e in FINGERPRINTS
+        if e["browser_type"] == browser_type and not impersonate_is_dead(e["impersonate"])
+    ]
+
+
+def pick_impersonate(family: str, *, prefer: str = "") -> str:
+    """按家族从统一指纹表挑一条活指纹；prefer 指定历史首选，活着就沿用。
+
+    singleton 请求（支付链接 / 卡库支付 / 计划检查 / token 刷新 / 2FA /
+    导出上传）以前把版本号写死在调用点 —— chrome110 今天活，CF 拉黑它之后
+    这些链路一起死，得人肉改十几处。改走统一表后行为不变（prefer 活着就
+    还是它），prefer 死了自动落到家族第一条活指纹，调用方一行不用动。
+
+    家族整族死绝时退到全表第一条活指纹（总比拿空串建裸会话强）；
+    全表死绝（所有家族被拉黑）直接抛错 —— 那是配置灾难，要炸得响。
+    """
+    pool = [e for e in _family(family) if not impersonate_is_dead(e["impersonate"])]
+    if not pool:
+        pool = [e for e in FINGERPRINTS if not impersonate_is_dead(e["impersonate"])]
+    if not pool:
+        raise RuntimeError(
+            "统一指纹表为空 —— 所有家族指纹均被拉黑，"
+            "请更新 regix/fingerprint/generator.py 的版本表"
+        )
+    if prefer and not impersonate_is_dead(prefer) and any(e["impersonate"] == prefer for e in pool):
+        return prefer
+    return pool[0]["impersonate"]
 
 _MAC_SCREENS = [
     "1440x900",
@@ -40,33 +201,8 @@ _MAC_SCREENS = [
 ]
 
 # ---------------------------------------------------------------------------
-# iOS Safari
+# iOS Safari（版本登记见顶部统一指纹表）
 # ---------------------------------------------------------------------------
-_IOS_SAFARI_VERSIONS = [
-    {
-        "impersonate": "safari18_0_ios",
-        "safari_ver": "18.0",
-        "webkit_ver": "605.1.15",
-        "ios_versions": ["18_0", "18_1", "18_1_1"],
-    },
-    {
-        # ⚠️ curl_cffi 的命名规则是「无下划线的版本号」：safari18_4_ios 不存在，
-        #    正确写法是 safari184_ios。写错的话 curl_cffi 直接抛
-        #    "Impersonating safari18_4_ios is not supported"，
-        #    这个指纹 100% 失败（实测整轮 warmup 4 次全废）。
-        "impersonate": "safari184_ios",
-        "safari_ver": "18.4",
-        "webkit_ver": "605.1.15",
-        "ios_versions": ["18_4", "18_4_1"],
-    },
-    {
-        "impersonate": "safari260_ios",
-        "safari_ver": "26.0",
-        "webkit_ver": "605.1.15",
-        "ios_versions": ["26_0", "26_1"],
-    },
-]
-
 _IPHONE_SCREENS = [
     "390x844",   # iPhone 13 / 14
     "393x852",   # iPhone 14 Pro / 15
@@ -75,27 +211,8 @@ _IPHONE_SCREENS = [
 ]
 
 # ---------------------------------------------------------------------------
-# Chrome (Windows)
-# sec_ch_ua / sec_ch_ua_full_version_list 直接取自 curl_cffi 实际发出的值，
-# 品牌顺序按 Chromium GREASE 算法随版本变化，不能自己拼接！
+# Chrome (Windows)（版本登记见顶部统一指纹表）
 # ---------------------------------------------------------------------------
-_CHROME_VERSIONS = [
-    {
-        "impersonate": "chrome146",
-        "ver": "146",
-        "full_ver": "146.0.0.0",
-        "sec_ch_ua": '"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"',
-        "sec_ch_ua_full_version_list": '"Chromium";v="146.0.0.0", "Not-A.Brand";v="24.0.0.0", "Google Chrome";v="146.0.0.0"',
-    },
-    {
-        "impersonate": "chrome150",
-        "ver": "150",
-        "full_ver": "150.0.0.0",
-        "sec_ch_ua": '"Not;A=Brand";v="8", "Chromium";v="150", "Google Chrome";v="150"',
-        "sec_ch_ua_full_version_list": '"Not;A=Brand";v="8.0.0.0", "Chromium";v="150.0.0.0", "Google Chrome";v="150.0.0.0"',
-    },
-]
-
 _WIN_SCREENS = [
     "1920x1080",
     "1366x768",
@@ -105,13 +222,7 @@ _WIN_SCREENS = [
 ]
 
 # ---------------------------------------------------------------------------
-# Firefox (Windows)
-# ---------------------------------------------------------------------------
-_FIREFOX_VERSIONS = [
-    {"impersonate": "firefox144", "ver": "144.0"},
-    {"impersonate": "firefox147", "ver": "147.0"},
-]
-
+# Firefox (Windows)（版本登记见顶部统一指纹表）
 # ---------------------------------------------------------------------------
 # 国家 → 时区/语言画像（IP 地理联动优化）
 # ---------------------------------------------------------------------------
@@ -362,14 +473,25 @@ _LANGUAGES = [
 ]
 
 _BROWSER_WEIGHTS = [
-    ("mac_safari", 30),
+    # 家族抽取权重（意图配比）。黑名单可能把某家族整族滤空 —— 加载期把空
+    # 家族从可抽取集合里剔除并留日志，别让每次登录都炸 IndexError。
+    #
+    # firefox 只降到 10 而不是砍掉：它目前仅 firefox133 一条活（2026-12-07
+    # 实测，135/144/147 全灭、curl_cffi 泛型 firefox 也是死 147 TLS），单候选
+    # 意味着家族内无可换指纹 —— 但它是 chrome/safari 之外唯一的第三引擎逃生
+    # 门（CF 杀指纹是一波一波的，别在它瘦的时候把门拆了）。133 哪天死了走
+    # 黑名单 → 家族自动剔除的路径，一行代码都不用改。
+    ("mac_safari", 35),
     ("ios_safari", 15),
-    ("chrome",     35),
-    ("firefox",    20),
+    ("chrome",     40),
+    ("firefox",    10),
 ]
+for _bt, _ in _BROWSER_WEIGHTS:
+    if not _family(_bt):
+        _logger.warning("[fingerprint] %s 家族经黑名单过滤后已无活指纹，不参与抽取", _bt)
 
-_BROWSER_TYPES = [t for t, _ in _BROWSER_WEIGHTS]
-_WEIGHTS = [w for _, w in _BROWSER_WEIGHTS]
+_BROWSER_TYPES = [t for t, _ in _BROWSER_WEIGHTS if _family(t)]
+_WEIGHTS = [w for t, w in _BROWSER_WEIGHTS if _family(t)]
 
 
 # ---------------------------------------------------------------------------
@@ -437,9 +559,10 @@ def _apply_hardware(fp: dict, r: random.Random) -> None:
 # ---------------------------------------------------------------------------
 
 def _gen_mac_safari(r: random.Random) -> dict:
-    safari = r.choice(_SAFARI_VERSIONS)
-    macos_ver = r.choice(safari["macos_versions"])
-    others = [s["impersonate"] for s in _SAFARI_VERSIONS if s["impersonate"] != safari["impersonate"]]
+    pool = _family("mac_safari")
+    safari = r.choice(pool)
+    macos_ver = r.choice(safari["os_versions"])
+    others = [e["impersonate"] for e in pool if e["impersonate"] != safari["impersonate"]]
     return {
         "browser_type": "mac_safari",
         "impersonate": safari["impersonate"],
@@ -447,7 +570,7 @@ def _gen_mac_safari(r: random.Random) -> dict:
         "user_agent": (
             f"Mozilla/5.0 (Macintosh; Intel Mac OS X {macos_ver}) "
             f"AppleWebKit/{safari['webkit_ver']} (KHTML, like Gecko) "
-            f"Version/{safari['safari_ver']} Safari/{safari['webkit_ver']}"
+            f"Version/{safari['ver']} Safari/{safari['webkit_ver']}"
         ),
         "sec_ch_ua": "",
         "sec_ch_ua_platform": "",
@@ -457,9 +580,10 @@ def _gen_mac_safari(r: random.Random) -> dict:
 
 
 def _gen_ios_safari(r: random.Random) -> dict:
-    safari = r.choice(_IOS_SAFARI_VERSIONS)
-    ios_ver = r.choice(safari["ios_versions"])
-    others = [s["impersonate"] for s in _IOS_SAFARI_VERSIONS if s["impersonate"] != safari["impersonate"]]
+    pool = _family("ios_safari")
+    safari = r.choice(pool)
+    ios_ver = r.choice(safari["os_versions"])
+    others = [e["impersonate"] for e in pool if e["impersonate"] != safari["impersonate"]]
     fallbacks = [safari["impersonate"]] + others
     return {
         "browser_type": "ios_safari",
@@ -468,7 +592,7 @@ def _gen_ios_safari(r: random.Random) -> dict:
         "user_agent": (
             f"Mozilla/5.0 (iPhone; CPU iPhone OS {ios_ver} like Mac OS X) "
             f"AppleWebKit/{safari['webkit_ver']} (KHTML, like Gecko) "
-            f"Version/{safari['safari_ver']} Mobile/15E148 Safari/604.1"
+            f"Version/{safari['ver']} Mobile/15E148 Safari/604.1"
         ),
         "sec_ch_ua": "",
         "sec_ch_ua_platform": "",
@@ -478,11 +602,12 @@ def _gen_ios_safari(r: random.Random) -> dict:
 
 
 def _gen_chrome(r: random.Random) -> dict:
-    chrome = r.choice(_CHROME_VERSIONS)
-    others = [c["impersonate"] for c in _CHROME_VERSIONS if c["impersonate"] != chrome["impersonate"]]
+    pool = _family("chrome")
+    chrome = r.choice(pool)
+    others = [e["impersonate"] for e in pool if e["impersonate"] != chrome["impersonate"]]
     # sec-ch-ua 直接用预存值（品牌顺序随版本变化，不能自己拼）
     sec_ch_ua = chrome["sec_ch_ua"]
-    sec_ch_ua_full_version_list = chrome["sec_ch_ua_full_version_list"]
+    sec_ch_ua_full_version_list = chrome.get("sec_ch_ua_full_version_list", "")
     # Windows 10 22H2(19045) / Windows 11 (UA 里说 10.0 但 CH 可报 15)
     win_platform_versions = ["10.0.19045", "15.0.0"]
     platform_version = r.choice(win_platform_versions)
@@ -494,7 +619,7 @@ def _gen_chrome(r: random.Random) -> dict:
         "user_agent": (
             f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             f"AppleWebKit/537.36 (KHTML, like Gecko) "
-            f"Chrome/{chrome['full_ver']} Safari/537.36"
+            f"Chrome/{chrome['ver']} Safari/537.36"
         ),
         "sec_ch_ua": sec_ch_ua,
         "sec_ch_ua_platform": '"Windows"',
@@ -509,8 +634,9 @@ def _gen_chrome(r: random.Random) -> dict:
 
 
 def _gen_firefox(r: random.Random) -> dict:
-    ff = r.choice(_FIREFOX_VERSIONS)
-    others = [f["impersonate"] for f in _FIREFOX_VERSIONS if f["impersonate"] != ff["impersonate"]]
+    pool = _family("firefox")
+    ff = r.choice(pool)
+    others = [e["impersonate"] for e in pool if e["impersonate"] != ff["impersonate"]]
     fallbacks = [ff["impersonate"]] + others
     return {
         "browser_type": "firefox",
@@ -620,18 +746,8 @@ def generate_fingerprint(rng: random.Random | None = None, country_code: str = "
 
 # ---------------------------------------------------------------------------
 # impersonate → UA 映射（TLS 旋转用）
+# 表项结构见顶部统一指纹表；_ALL_IMPERSONATES 在那里构建。
 # ---------------------------------------------------------------------------
-
-_ALL_IMPERSONATES: dict[str, dict] = {}
-
-for s in _SAFARI_VERSIONS:
-    _ALL_IMPERSONATES[s["impersonate"]] = {"type": "mac_safari", "data": s}
-for s in _IOS_SAFARI_VERSIONS:
-    _ALL_IMPERSONATES[s["impersonate"]] = {"type": "ios_safari", "data": s}
-for c in _CHROME_VERSIONS:
-    _ALL_IMPERSONATES[c["impersonate"]] = {"type": "chrome", "data": c}
-for f in _FIREFOX_VERSIONS:
-    _ALL_IMPERSONATES[f["impersonate"]] = {"type": "firefox", "data": f}
 
 
 def fingerprint_for_impersonate(impersonate: str, current_fp: dict) -> dict:
@@ -655,14 +771,14 @@ def fingerprint_for_impersonate(impersonate: str, current_fp: dict) -> dict:
     if not entry:
         return fp
 
-    t, d = entry["type"], entry["data"]
+    t = entry["browser_type"]
     fp["impersonate"] = impersonate
     fp["browser_type"] = t
     fp["user_agent"] = ua_for_impersonate(impersonate, fp.get("user_agent", ""))
 
     if t == "chrome":
-        fp["sec_ch_ua"] = d["sec_ch_ua"]
-        fp["sec_ch_ua_full_version_list"] = d["sec_ch_ua_full_version_list"]
+        fp["sec_ch_ua"] = entry["sec_ch_ua"]
+        fp["sec_ch_ua_full_version_list"] = entry.get("sec_ch_ua_full_version_list", "")
         # platform/mobile/arch/bitness/model/platform_version 只跟设备走，
         # 不随 Chrome 版本变，沿用原指纹即可（缺失时给桌面 Windows 默认值）
         fp.setdefault("sec_ch_ua_platform", '"Windows"')
@@ -690,31 +806,31 @@ def ua_for_impersonate(impersonate: str, current_ua: str) -> str:
     if not entry:
         return current_ua
 
-    t, d = entry["type"], entry["data"]
+    t = entry["browser_type"]
 
     if t == "mac_safari":
-        macos_ver = random.choice(d["macos_versions"])
+        macos_ver = random.choice(entry["os_versions"])
         return (
             f"Mozilla/5.0 (Macintosh; Intel Mac OS X {macos_ver}) "
-            f"AppleWebKit/{d['webkit_ver']} (KHTML, like Gecko) "
-            f"Version/{d['safari_ver']} Safari/{d['webkit_ver']}"
+            f"AppleWebKit/{entry['webkit_ver']} (KHTML, like Gecko) "
+            f"Version/{entry['ver']} Safari/{entry['webkit_ver']}"
         )
     elif t == "ios_safari":
-        ios_ver = random.choice(d["ios_versions"])
+        ios_ver = random.choice(entry["os_versions"])
         return (
             f"Mozilla/5.0 (iPhone; CPU iPhone OS {ios_ver} like Mac OS X) "
-            f"AppleWebKit/{d['webkit_ver']} (KHTML, like Gecko) "
-            f"Version/{d['safari_ver']} Mobile/15E148 Safari/604.1"
+            f"AppleWebKit/{entry['webkit_ver']} (KHTML, like Gecko) "
+            f"Version/{entry['ver']} Mobile/15E148 Safari/604.1"
         )
     elif t == "chrome":
         return (
             f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             f"AppleWebKit/537.36 (KHTML, like Gecko) "
-            f"Chrome/{d['full_ver']} Safari/537.36"
+            f"Chrome/{entry['ver']} Safari/537.36"
         )
     elif t == "firefox":
         return (
-            f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{d['ver']}) "
-            f"Gecko/20100101 Firefox/{d['ver']}"
+            f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{entry['ver']}) "
+            f"Gecko/20100101 Firefox/{entry['ver']}"
         )
     return current_ua

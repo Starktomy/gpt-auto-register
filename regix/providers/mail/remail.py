@@ -217,7 +217,9 @@ class RemailMailProvider(MailProvider):
         if sess is None:
             try:
                 from curl_cffi.requests import Session as CffiSession
-                sess = CffiSession(impersonate="chrome136")
+                from regix.fingerprint.generator import pick_impersonate
+
+                sess = CffiSession(impersonate=pick_impersonate("chrome", prefer="chrome136"))
                 sess.trust_env = False
                 self._session = sess
             except ImportError:

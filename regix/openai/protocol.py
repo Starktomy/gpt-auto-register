@@ -53,9 +53,10 @@ class ProtocolMixin:
            不是换成 safari —— 换指纹只是绕开症状，且会让 self._fingerprint 与
            self._ua 不一致（后续 _common_headers 会拿旧家族的 CH 配新 UA，更假）。
 
-        重试只换出口 IP，不换指纹（指纹本来就没问题，见上）：代理池按会话分配
-        出口，新 session ≈ 新 IP，绕开连不上的坏 IP。cookie 跟着 session 一起
-        清掉是对的：失败轮本来就没种到有用的东西。
+        重试先换指纹再换出口 IP（两个都换，见循环内注释）：2026-12-07 实测
+        CF 403 也有**指纹级**的（safari260 / firefox144/147/135 全局拉黑，同 IP
+        换活指纹就 200），「只换 IP 不换指纹」会让滚到死指纹的流程 4 连撞。
+        cookie 跟着 session 一起清掉是对的：失败轮本来就没种到有用的东西。
 
         注：URL 保持首页 `/`。实测对比过 `/auth/login`（16 轮 vs 10 轮），
         失败率 18.75% vs 20%，无差异，不值得换。
@@ -68,14 +69,22 @@ class ProtocolMixin:
 
         for attempt in range(4):
             if attempt:
-                # 只换出口 IP（新 session = 新出口），指纹保持不变：
-                # 403 是缺 client hints 导致的，已在头里修好，不是指纹的锅。
                 time.sleep(3 + attempt * 2)
-                self.session = create_http_session(
-                    proxy=self.config.proxy,
-                    impersonate=self._impersonate_candidates[self._impersonate_idx],
-                    user_agent=self._ua,
-                )
+                # 2026-12-07 实测：CF 403 是**指纹级**的，不只是出口 IP 问题 ——
+                # safari260 / firefox144/147/135 的 TLS 指纹被全局拉黑（跨 3 个
+                # 出口全 403 只发 __cf_bm），同一出口换 chrome150 / safari18_0
+                # 都是 200。warmup 以前「只换出口不换指纹」，滚到死指纹时 4 次
+                # 重试全撞同一堵墙，整条登录链报废。先换指纹（_rotate 会同步
+                # UA + client hints 并保留 __cf 系 cookie），指纹用尽才退回
+                # 旧逻辑（同指纹重建 session，换出口赌一把）。
+                if not self._rotate_impersonate_session():
+                    self.session = create_http_session(
+                        proxy=self.config.proxy,
+                        impersonate=self._impersonate_candidates[self._impersonate_idx],
+                        user_agent=self._ua,
+                    )
+                # 头要跟着新指纹重算（sec-ch-ua* 全从 self._fingerprint 取）
+                headers = self._navigation_headers()
             try:
                 resp = self.session.get(
                     "https://chatgpt.com", headers=headers, timeout=40,
@@ -105,6 +114,19 @@ class ProtocolMixin:
             )
 
         logger.error("warmup 4 次均未种到 oai-did cookie —— 此时继续走注册链必然 409 invalid_state")
+        # 指纹级 403 记账（2026-12-07）：CF 封的是 TLS 指纹版本本身，同一出口
+        # 换指纹就 200 —— 所以撞墙要全局记在 fingerprint_bans 表里，超阈值自动
+        # 封禁，其他号不再拿到它。一次 warmup 只记一次命中：单次 403 可能是
+        # 出口 IP 抽风，两次独立命中才符合指纹级的形态（阈值说明见
+        # storage/fingerprints.py）。记账失败不能把登录链带崩。
+        try:
+            from regix.services.fingerprint_ops import record_warmup_403
+
+            imp = str((getattr(self, "_fingerprint", None) or {}).get("impersonate") or "")
+            if imp:
+                record_warmup_403(imp, reason=f"warmup 4x 未种到 oai-did（最后一次 HTTP {status}）")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"warmup 403 记账失败: {exc}")
         return False
 
     def check_proxy(self) -> bool:

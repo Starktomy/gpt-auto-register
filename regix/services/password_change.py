@@ -12,6 +12,7 @@ from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from regix.config import Config
+from regix.fingerprint.generator import pick_impersonate
 from regix.openai.auth_flow import AuthFlow
 from regix.services.codex_login import CodexLoginError, build_mail_provider
 from regix.storage import facade as db
@@ -110,7 +111,7 @@ def _check_password_action(row: dict, proxy: str = "") -> str:
         from regix.http.client import create_http_session
         from regix.services.plan_check import token_claims
 
-        session = create_http_session(proxy=proxy or None, impersonate="chrome136")
+        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome136"))
         headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {at}",
@@ -212,10 +213,21 @@ def change_account_password(
         def _account_callback(_email: str) -> dict:
             return {"password": old_password, "totp_secret": totp_secret}
 
+        # 指纹粘性（2026-12-07）：改密是这个号的操作，沿用它存着的指纹 ——
+        # 换个身份来改密，号就像被两个人经手。取不到（没存过/到期/被封）才随机。
+        try:
+            from regix.services.fingerprint_ops import load_sticky_fingerprint
+
+            sticky_fp = load_sticky_fingerprint(str(email or ""))
+        except Exception as exc:  # noqa: BLE001 - 取不到就当没存过
+            logger.warning("[pwchange] 读粘性指纹失败: %s", exc)
+            sticky_fp = None
+
         flow = AuthFlow(
             cfg,
             env_overrides=env_overrides,
             account_callback=_account_callback,
+            fingerprint=sticky_fp,
         )
         flow._is_existing_account = True
         return flow

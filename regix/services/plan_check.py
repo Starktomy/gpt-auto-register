@@ -12,6 +12,7 @@ from typing import Any, Callable
 from urllib.parse import quote
 from uuid import uuid4
 
+from regix.fingerprint.generator import pick_impersonate
 from regix.http.client import create_http_session
 
 logger = logging.getLogger(__name__)
@@ -269,7 +270,7 @@ def check_account_plan(
                 if session_factory is not None
                 else create_http_session(
                     proxy=proxy_url or None,
-                    impersonate="chrome110",
+                    impersonate=pick_impersonate("chrome", prefer="chrome110"),
                 )
             )
             response = session.get(

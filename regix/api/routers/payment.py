@@ -42,8 +42,12 @@ _ERROR_MESSAGES = {
     "stripe_init_http_failed": "Stripe 初始化失败（HTTP {http_status}）",
     "stripe_init_response_invalid": "Stripe 初始化响应不是合法 JSON",
     "checkout_risk_blocked": "OpenAI 风控拦截：该账号被判定为异常活动，换个出口 IP 或稍后再试",
-    "codex_token_missing": "该号没有 Codex refresh_token，支付接口只认 Codex 签发的 AT；先点「重登换 Codex token」",
+    # 2026-12-07 更正：支付链不再要求 Codex token（sentinel 才是闸门），这条
+    # 只在「库里没 access_token 且 Codex 刷新兜底也失败」时才出现。
+    "codex_token_missing": "该号库里没有可用的 access_token，Codex 刷新也失败了；先点「重登换 Codex token」",
     "codex_token_refresh_failed": "Codex refresh_token 刷新失败，需要重登一次",
+    "checkout_sentinel_failed": "Sentinel token 铸造失败（QuickJS/Node 链），支付请求会被风控拦；检查 node 与 sentinel 版本后重试",
+    "checkout_token_expired": "这个号的 web session 的 access_token 已过期（session 实际已死），需要重登一次",
     "proxy_unavailable": "该号绑定的代理已经连不上（粘性代理过期），请清除或更换代理后重试",
     "checkout_country_mismatch": "账单国家必须与请求出口 IP 的国家一致（当前出口 {exit_country}），改用对应区域或先切换代理",
     "checkout_rate_limited": "OpenAI 限流了，稍后再试",

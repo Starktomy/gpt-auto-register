@@ -7,6 +7,8 @@ from typing import Optional
 
 from proxykit import parse_proxy
 
+from regix.fingerprint.generator import impersonate_is_dead, pick_impersonate
+
 logger = logging.getLogger(__name__)
 
 # 尝试使用 curl_cffi（推荐，自带 TLS 指纹模拟）
@@ -128,13 +130,24 @@ class _TlsRetrySession:
 
 def create_http_session(
     proxy: Optional[str] = None,
-    impersonate: str = "safari18_0",
+    impersonate: str = pick_impersonate("mac_safari", prefer="safari18_0"),
     user_agent: Optional[str] = None,
 ):
     """
     创建 HTTP 会话。优先使用 curl_cffi 模拟浏览器 TLS 指纹，
     不可用时降级到 requests。
     """
+    # 死指纹闸口：被 CF 拉黑的 impersonate 在这里直接抛，不建会话。
+    # 刻意抛错而不是悄悄换指纹 —— 换 TLS 家族必须同步换 UA + client hints
+    # （这层拿不到），悄悄换只会造出「Chrome TLS + Safari UA」这种 CF 必杀
+    # 的组合。上层（warmup / registration）有自己的换指纹重试，会接住这个错。
+    if impersonate_is_dead(impersonate):
+        raise RuntimeError(
+            f"指纹 {impersonate!r} 已被 CF 全局拉黑"
+            f"（见 regix/fingerprint/generator.py 的 DEAD_IMPERSONATES），"
+            f"禁止创建会话 —— 请换活指纹（chrome150 / chrome146 / safari18_0 / "
+            f"safari2601 / firefox133 等均已实测存活）"
+        )
     try:
         config = parse_proxy(proxy)
     except ValueError:

@@ -22,15 +22,16 @@ def clean_db():
 
     db.init_db()
     con = db._conn()
-    for table in (
-        "card_pool",
-        "remail_orders",
-        "proxy_pool",
-        "runs",
-        "registered",
-        "outlook_accounts",
-        "settings",
-    ):
+    # 表清单从 schema 派生，不手写 —— 手写列表加新表必忘（runs 表以前就
+    # 漏过一次）。sqlite_sequence 之类的内部表排除掉。
+    tables = [
+        r[0]
+        for r in con.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    ]
+    for table in tables:
         con.execute(f"DELETE FROM {table}")
     con.commit()
     con.close()

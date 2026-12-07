@@ -84,3 +84,12 @@ config.local.json
 .env
 .env.local
 secrets.json
+
+# ──────────────── 前端构建产物（2026-12-07 移出 git）────────────────
+#    webui/static/ 整目录都是 vite 的产物（assets/*.js|css + index.html 由
+#    webui/frontend/ 源码构建），每次 build 全套 hash 换名，追踪它们只会制造
+#    44 文件删 + 44 文件增的 churn。两种部署各自构建：
+#      · Docker：Dockerfile 的 web-build 阶段自己 build，不碰宿主机文件；
+#      · 宿主机直跑：clone 后先 `cd webui/frontend && npm ci && npm run build`
+#    再起服务。源码在 webui/frontend/，产物只是缓存。
+webui/static/

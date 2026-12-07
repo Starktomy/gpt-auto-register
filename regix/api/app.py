@@ -48,6 +48,21 @@ async def _lifespan(_app: FastAPI):
         logging.getLogger("regix.api").warning(
             "[startup] release_stale failed: %s", exc
         )
+    # 把 fingerprint_bans 表里的封禁装进运行期注册表 —— warmup 撞墙累积的
+    # 自动封禁跨重启保留，create_http_session / pick_impersonate / 指纹抽取
+    # 三处同时生效（见 storage/fingerprints.py）。
+    try:
+        from ..storage import facade as db
+
+        banned = db.sync_bans_to_registry()
+        if banned:
+            logging.getLogger("regix.api").info(
+                "[startup] 指纹封禁表已装载: %s", ", ".join(banned)
+            )
+    except Exception as exc:
+        logging.getLogger("regix.api").warning(
+            "[startup] 指纹封禁装载失败: %s", exc
+        )
     yield
 
 

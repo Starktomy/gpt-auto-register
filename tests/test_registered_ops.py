@@ -255,7 +255,8 @@ def test_bind_2fa_api_returns_new_secret(clean_db, monkeypatch):
 # ─────────────────────── rotated token persistence ───────────────────────
 
 
-def test_update_registered_tokens_only_touches_given_columns(clean_db):
+def test_update_registered_session_only_touches_given_columns(clean_db):
+    """update_registered_session 是 token 落库的唯一入口（2026-12-07 起二合一）。"""
     clean_db.save_registered(
         {
             "email": "tok@example.com",
@@ -265,7 +266,7 @@ def test_update_registered_tokens_only_touches_given_columns(clean_db):
             "password": "pw",
         }
     )
-    assert clean_db.update_registered_tokens("tok@example.com", refresh_token="new-rt") is True
+    assert clean_db.update_registered_session("tok@example.com", refresh_token="new-rt") is True
     row = clean_db.get_registered("tok@example.com")
     assert row["refresh_token"] == "new-rt"
     assert row["access_token"] == "old-at"
@@ -274,23 +275,28 @@ def test_update_registered_tokens_only_touches_given_columns(clean_db):
 
 
 def test_resolve_checkout_token_persists_rotated_refresh_token(monkeypatch, clean_db):
-    """A refresh grant invalidates the old RT; it must be written back."""
-    import regix.services.payment as payment_module
+    """A refresh grant invalidates the old RT; it must be written back.
+
+    2026-12-07 起:只有库里**没有** access_token 时 resolve 才会去刷新
+    (有现成 token 就直接用 + sentinel,不再为支付烧 RT)。
+    """
+    import regix.services.token_ops as token_ops_module
+    from regix.services.payment import resolve_checkout_token
 
     clean_db.save_registered(
-        {"email": "rotate@example.com", "access_token": "web-at", "refresh_token": "rt-0"}
+        {"email": "rotate@example.com", "access_token": "", "refresh_token": "rt-0"}
     )
     row = clean_db.get_registered("rotate@example.com")
     monkeypatch.setattr(
-        payment_module,
+        token_ops_module,
         "refresh_codex_token",
-        lambda rt, proxy="", timeout=30: {
+        lambda rt, timeout=30, proxy="": {
             "access_token": "codex-at",
             "refresh_token": "rt-1",
             "id_token": "id-1",
         },
     )
-    token, source = payment_module.resolve_checkout_token(row)
+    token, source = resolve_checkout_token(row)
     assert (token, source) == ("codex-at", "codex_refresh")
     stored = clean_db.get_registered("rotate@example.com")
     assert stored["refresh_token"] == "rt-1"

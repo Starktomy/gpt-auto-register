@@ -36,6 +36,7 @@ from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 from regix.http.client import create_http_session
+from regix.fingerprint.generator import pick_impersonate
 from regix.services.payment import (
     DEFAULT_STRIPE_PK,
     PLAN_NAME_MAP,
@@ -572,16 +573,27 @@ def _checkout_call(
         data = json.loads(content) if content else {}
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         data = {}
+    # 精确归因（2026-12-07）：sentinel 缺失时的 400 风控 / 401，根因是缺
+    # OpenAI-Sentinel-Token 而不是号被风控 —— 报 checkout_sentinel_failed，
+    # 别让用户白重登或白换 IP。带 sentinel 还撞风控才是真风控。
+    has_sentinel = bool((headers or {}).get("OpenAI-Sentinel-Token"))
     if status in {401, 403}:
+        detail_text = content.decode("utf-8", errors="ignore")[:200]
+        if status == 401 and "could not parse" in detail_text.lower():
+            # AT 过期/不可用（2026-12-07 实测：session 接口回 200 但 AT 是一個月
+            # 前签发、exp 已过 → 这里 401）。和「没带 sentinel」区分开，报错才准。
+            raise CardPaymentError("checkout_token_expired", http_status=status, detail=detail_text)
         raise CardPaymentError(
-            "checkout_unauthorized" if status == 401 else "checkout_forbidden",
+            "checkout_sentinel_failed" if (status == 401 and not has_sentinel)
+            else ("checkout_unauthorized" if status == 401 else "checkout_forbidden"),
             http_status=status,
         )
     if not 200 <= status < 300:
         detail_text = content.decode("utf-8", errors="ignore")[:200]
-        raise CardPaymentError(
-            _classify_checkout_error(detail_text, status), http_status=status, detail=detail_text,
-        )
+        code = _classify_checkout_error(detail_text, status)
+        if code == "checkout_risk_blocked" and not has_sentinel:
+            code = "checkout_sentinel_failed"
+        raise CardPaymentError(code, http_status=status, detail=detail_text)
     return data if isinstance(data, dict) else {}
 
 
@@ -772,7 +784,7 @@ def pay_with_card(
     def _new_session() -> Any:
         if session_factory is not None:
             return session_factory()
-        return create_http_session(proxy=effective_proxy or None, impersonate="chrome110")
+        return create_http_session(proxy=effective_proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
 
     # ⚠️ 整条链（ChatGPT checkout + Sentinel + Stripe 腿 + 状态轮询）共用
     #    **同一个 session**：同一代理 URL、同一个连接池 —— 支付流程中出口 IP
@@ -786,6 +798,18 @@ def pay_with_card(
         headers = card_checkout_headers(
             token, cookie_header=cookie_header, device_id=device_id,
         )
+        # 建单步也必须带 Sentinel（2026-12-07 实测：web session AT 不带
+        # sentinel → 400 unusual activity；带 → 200）。confirm 步早就在铸，
+        # 建单步以前漏了 —— 那是「支付链只认 Codex AT」误诊的源头。
+        # 铸造失败**不致命**：Codex AT 不带也能过；web AT 会吃 400，而
+        # _checkout_call 会把「没带 sentinel 的 400/401」精确归因成
+        # checkout_sentinel_failed（见该函数）。
+        try:
+            headers["OpenAI-Sentinel-Token"] = _mint_checkout_sentinel(
+                session, headers["oai-device-id"]
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"[card-pay] Sentinel 铸造失败（继续；web AT 会吃 400）: {exc}")
 
         # 显式 checkout_id = 对已有 internal 会话直付（拒卡换卡重试的路径）。
         direct_checkout_id = str(checkout_id or "").strip()
@@ -1383,11 +1407,11 @@ def pay_with_card_for_account(
                 processor_entity=processor_entity,
             )
         except CardPaymentError as exc:
-            # 与 generate_payment_link_for_account 同口径：把 token 口径问题从
-            # 风控拦截里拆出来，前端才能提示「重登换 Codex token」。
-            if exc.code == "checkout_risk_blocked" and token_source == "session":
-                raise CardPaymentError("codex_token_missing") from exc
-            if exc.code == "checkout_risk_blocked" and token_source == "codex_refresh_failed":
+            # Codex 兜底刷新失败时用的库存 token 大概率也是死的 → 提示重登。
+            # session 源（exp 校验过的 web AT）是正常路径，错误原样报。
+            if token_source == "codex_refresh_failed" and exc.code in {
+                "checkout_risk_blocked", "checkout_unauthorized", "checkout_token_expired",
+            }:
                 raise CardPaymentError("codex_token_refresh_failed") from exc
             raise
 
@@ -1466,7 +1490,7 @@ def checkout_status_for_account(
 
     session = None
     try:
-        session = create_http_session(proxy=effective_proxy or None, impersonate="chrome110")
+        session = create_http_session(proxy=effective_proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
         headers = card_checkout_headers(
             token,
             cookie_header=str(row.get("cookie_header") or ""),

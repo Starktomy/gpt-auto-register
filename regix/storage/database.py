@@ -118,6 +118,14 @@ def _init_db_on(con: sqlite3.Connection) -> None:
             -- 是这个号的凭证全集，比拆开的几列信息更全。
             session_json    TEXT,
             extra_json      TEXT,
+            -- token_updated_at:最近一次写 access/refresh/id token 的时间(epoch)。
+            -- 轮换落库的唯一时间证据 —— 出「谁刷了这个号的 RT、落库成没成」
+            -- 这类问题时，没有它就只能靠 token hash 对比猜。
+            token_updated_at REAL,
+            -- fingerprint_json:这个号粘住的浏览器指纹(整份 dict,含 TLS/UA/CH/
+            -- 屏幕/语言/时区/navigator 全部信号)。同一身份反复登录才像真人，
+            -- 每次登录重滚一套引擎反而是自动化特征。
+            fingerprint_json TEXT,
             created_at      REAL
         );
 
@@ -130,6 +138,18 @@ def _init_db_on(con: sqlite3.Connection) -> None:
             log_path        TEXT,
             error           TEXT,
             error_category  TEXT         -- network / account / unknown
+        );
+
+        -- 指纹封禁表：CF 403 是**指纹级**的（同一出口换指纹就 200），所以封禁
+        -- 必须全局共享 —— A 号在 firefox147 上撞墙，B 号就不该再拿到它。
+        -- 这是 regix/fingerprint/generator.py:DEAD_IMPERSONATES 的数据化版本：
+        -- 代码里的静态黑名单是地板，这里是运行期自动累积的。
+        CREATE TABLE IF NOT EXISTS fingerprint_bans (
+            impersonate     TEXT PRIMARY KEY,
+            hits            INTEGER NOT NULL DEFAULT 0,
+            banned_at       REAL,        -- NULL = 只记了命中，还没封
+            reason          TEXT,
+            first_hit_at    REAL
         );
 
         -- 代理池。原来代理只存在前端 localStorage（纯字符串数组），
@@ -227,6 +247,8 @@ def _init_db_on(con: sqlite3.Connection) -> None:
         ("session_json", "ALTER TABLE registered ADD COLUMN session_json TEXT"),
         ("totp_secret", "ALTER TABLE registered ADD COLUMN totp_secret TEXT"),
         ("totp_factor_id", "ALTER TABLE registered ADD COLUMN totp_factor_id TEXT"),
+        ("token_updated_at", "ALTER TABLE registered ADD COLUMN token_updated_at REAL"),
+        ("fingerprint_json", "ALTER TABLE registered ADD COLUMN fingerprint_json TEXT"),
     ):
         if col not in reg_cols:
             con.execute(ddl)

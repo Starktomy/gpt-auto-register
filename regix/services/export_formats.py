@@ -12,16 +12,24 @@
   分隔符照样保留（`邮箱----`），方便主人自己在文本里对齐、补齐。
 - 行序 = 「注册结果」表格里的顺序（created_at 倒序），好核对。
 
-注：CPA / SUB2API 的**手动导出已移除**（2026-08-06）。这两个面板都是
-「一次只吃一个号」的接口形态，而且必须先用 refresh_token 把 access_token
-换成 Codex 风格才认，手动导出满足不了，实测导出来用不了。
-要往这两个面板送号请用**自动推送**（注册完成后由 `exporter.run_exports` 直接 POST），
-在「导出配置」里开就行。
+注：`cpa_json` / `sub2api_json` 文件导出（`mode="download"`）：
+  - `cpa_json`：单号导出 `{email}.json`（CPA 8 字段格式），多号自动打包为 `cpa_json.zip`；
+  - `sub2api_json`：导出 `sub2api-data` v1 格式 JSON，直供 Sub2API 导入。
+  - ⚠️ 库里存的 access_token 是注册流程末尾覆盖成的 **ChatGPT 网页 NextAuth 风格**，
+    CPA / Sub2API 调上游不认（401 invalidated oauth token）。导出前必须先用
+    refresh_token 换成 Codex 风格 token —— 和自动推送（`exporter.run_exports`）同一条
+    链路：刷新后把**轮换出的新 refresh_token 立刻落库**（旧 RT 当场作废）。
+    刷不出来的号跳过并在响应 `skipped` 里说明，不再拿网页风格 token 凑数。
 """
 from __future__ import annotations
 
+import io
+import json
 import logging
+import re
+import zipfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -118,7 +126,179 @@ FORMATS: list[ExportFormat] = [
         render=lambda r: _s(r, "session_json"),
         note="session 接口完整响应，含 token 与 expires，务必妥善保管",
     ),
+    ExportFormat(
+        id="cpa_json",
+        label="CPA JSON",
+        filename="cpa_json.zip",
+        mode="download",
+        mime="application/json; charset=utf-8",
+        render_all=lambda rows: render_cpa_download(rows)[0],
+        note="导出前自动用 refresh_token 换 Codex token（新 RT 落库），单号 .json / 多号 .zip，直供 CLIProxyAPI 导入",
+    ),
+    ExportFormat(
+        id="sub2api_json",
+        label="Sub2API JSON",
+        filename="sub2api_data.json",
+        mode="download",
+        mime="application/json; charset=utf-8",
+        render_all=lambda rows: render_sub2api_download(rows)[0],
+        note="导出前自动用 refresh_token 换 Codex token（新 RT 落库），sub2api-data v1 格式，直供 Sub2API 导入",
+    ),
 ]
+
+
+def _safe_filename_stem(email: str, idx: int) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._@+-]+", "_", str(email or "").strip())
+    return stem or f"account_{idx}"
+
+
+def _refresh_rows_to_codex(rows: list) -> tuple[list[dict], list[dict]]:
+    """把库存行刷成 Codex 风格 token，返回 (可用行, 跳过明细)。
+
+    库存的 access_token 不能直接给 CPA / Sub2API：注册流程末尾会被覆盖成
+    网页风格，且随时可能已被上游吊销。这里统一走 `token_ops.
+    refresh_and_store_tokens`（带号上挂的代理）拿现发的 token，轮换出的新 RT
+    **立刻落库**（旧 RT 当场作废，不落库号就废了）。
+
+    刷新失败 / 缺 RT 的号跳过并在 skipped 里说明原因 —— 拿库存 token 凑数
+    只会把 401 转嫁给面板。没有「库存 AT 看起来还新鲜就用它」的兜底：web 风
+    格和 Codex 风格的 AT 在 claim 层面无法可靠区分（aud / client_id / scp 都
+    一样），唯一能保证可用的是刷新端点现发的那张。
+    """
+    from regix.services.token_ops import refresh_and_store_tokens
+
+    ready: list[dict] = []
+    skipped: list[dict] = []
+    for idx, row in enumerate(rows or [], start=1):
+        if not isinstance(row, dict):
+            skipped.append({"email": "", "reason": f"第 {idx} 行数据异常"})
+            continue
+        email = _s(row, "email") or f"account_{idx}"
+        rt = _s(row, "refresh_token")
+
+        if not rt:
+            skipped.append({
+                "email": email,
+                "reason": "缺 refresh_token，无法刷新 Codex token（请先重登该账号）",
+            })
+            continue
+
+        # get_registered / list_registered 都暴露顶层 proxy（2026-12-07 统一）
+        proxy = _s(row, "proxy")
+        try:
+            fresh = refresh_and_store_tokens(email, rt, proxy=proxy)
+        except Exception as exc:
+            skipped.append({"email": email, "reason": f"Codex token 刷新失败: {exc}"})
+            continue
+
+        ready.append({
+            **row,
+            "access_token": fresh["access_token"],
+            "refresh_token": fresh["refresh_token"],
+            "id_token": fresh["id_token"] or _s(row, "id_token"),
+        })
+    return ready, skipped
+
+
+def _skip_reason_summary(skipped: list[dict], limit: int = 3) -> str:
+    shown = "; ".join(f"{s.get('email') or '?'}: {s.get('reason')}" for s in skipped[:limit])
+    extra = f"（另有 {len(skipped) - limit} 个）" if len(skipped) > limit else ""
+    return shown + extra
+
+
+def render_cpa_download(rows: list[dict]) -> tuple[bytes, str, str, int, list[dict]]:
+    """Build CPA auth JSON file (1 account) or ZIP archive (2+ accounts).
+
+    返回 (bytes, filename, mime, count, skipped)。导出前先把行刷成 Codex 风格
+    token（见 `_refresh_rows_to_codex`），刷不动的号进 skipped。
+    """
+    from regix.services.exporter import build_cpa_token_json
+
+    ready, skipped = _refresh_rows_to_codex(rows)
+
+    items: list[tuple[str, dict]] = []
+    for idx, row in enumerate(ready, start=1):
+        try:
+            payload = build_cpa_token_json(row)
+        except RuntimeError as exc:
+            skipped.append({"email": _s(row, "email") or f"account_{idx}", "reason": str(exc)})
+            continue
+        email = _s(row, "email") or f"account_{idx}"
+        items.append((email, payload))
+
+    if not items:
+        raise ValueError(
+            "没有可导出的账号（导出前需用 refresh_token 刷成 Codex token）: "
+            + _skip_reason_summary(skipped)
+        )
+
+    if len(items) == 1:
+        email, payload = items[0]
+        blob = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        return blob, f"{_safe_filename_stem(email, 1)}.json", "application/json; charset=utf-8", 1, skipped
+
+    buf = io.BytesIO()
+    used_names: dict[str, int] = {}
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for idx, (email, payload) in enumerate(items, start=1):
+            stem = _safe_filename_stem(email, idx)
+            count = used_names.get(stem, 0) + 1
+            used_names[stem] = count
+            name = f"{stem}.json" if count == 1 else f"{stem}_{count}.json"
+            zf.writestr(name, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+    return buf.getvalue(), "cpa_json.zip", "application/zip", len(items), skipped
+
+
+def render_sub2api_download(rows: list[dict]) -> tuple[bytes, str, str, int, list[dict]]:
+    """Build Sub2API ``sub2api-data`` v1 JSON payload for one or more accounts.
+
+    返回 (bytes, filename, mime, count, skipped)。导出前先把行刷成 Codex 风格
+    token（见 `_refresh_rows_to_codex`），刷不动的号进 skipped。
+    """
+    from regix.services.exporter import _parse_group_ids, build_sub2api_payload
+    from regix.storage import facade as db
+
+    ready, skipped = _refresh_rows_to_codex(rows)
+
+    try:
+        sub2_cfg = db.get_export_internal_config().get("sub2api") or {}
+        group_ids = _parse_group_ids(sub2_cfg.get("sub2api_group_ids"))
+    except Exception:
+        group_ids = [2]
+
+    accounts: list[dict] = []
+    for row in ready:
+        try:
+            item = build_sub2api_payload(row, group_ids)
+        except RuntimeError as exc:
+            skipped.append({"email": _s(row, "email") or "?", "reason": str(exc)})
+            continue
+        creds = item.get("credentials")
+        if isinstance(creds, dict):
+            creds.setdefault("token_type", "Bearer")
+        item.setdefault("rate_multiplier", 1)
+        accounts.append(item)
+
+    if not accounts:
+        raise ValueError(
+            "没有可导出的账号（导出前需用 refresh_token 刷成 Codex token）: "
+            + _skip_reason_summary(skipped)
+        )
+
+    doc = {
+        "type": "sub2api-data",
+        "version": 1,
+        "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "proxies": [],
+        "accounts": accounts,
+    }
+    filename = (
+        f"{_safe_filename_stem(str(accounts[0].get('name') or ''), 1)}_sub2api.json"
+        if len(accounts) == 1
+        else "sub2api_data.json"
+    )
+    blob = json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+    return blob, filename, "application/json; charset=utf-8", len(accounts), skipped
 
 _BY_ID = {f.id: f for f in FORMATS}
 
@@ -162,14 +342,24 @@ def render_text(rows: list, fmt: "ExportFormat | str") -> str:
     return "\n".join(lines)
 
 
-def render_bytes(rows: list, fmt: "ExportFormat | str") -> bytes:
-    """mode=download：整份文件字节。"""
+def render_download(rows: list, fmt: "ExportFormat | str") -> tuple[bytes, str, str, int, list[dict]]:
+    """mode=download：返回 (bytes, filename, mime, count, skipped)。"""
     f = get_format(fmt) if isinstance(fmt, str) else fmt
     if f is None:
         raise KeyError(f"未知导出格式: {fmt}")
+    if f.id == "cpa_json":
+        return render_cpa_download(rows or [])
+    if f.id == "sub2api_json":
+        return render_sub2api_download(rows or [])
     if not f.render_all:
         raise RuntimeError(f"格式 {f.id} 不是下载格式")
-    return f.render_all(rows or [])
+    data = rows or []
+    return f.render_all(data), f.filename, f.mime, len(data), []
+
+
+def render_bytes(rows: list, fmt: "ExportFormat | str") -> bytes:
+    """mode=download：整份文件字节。"""
+    return render_download(rows, fmt)[0]
 
 
 # 兼容旧调用名

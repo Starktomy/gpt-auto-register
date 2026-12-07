@@ -258,48 +258,6 @@ def update_registered_manual(email: str, password: Optional[str] = None,
         return True
 
 
-def update_registered_tokens(
-    email: str,
-    *,
-    access_token: Optional[str] = None,
-    refresh_token: Optional[str] = None,
-    id_token: Optional[str] = None,
-) -> bool:
-    """Persist rotated OAuth tokens.
-
-    The Codex refresh grant **rotates** the refresh token: the response carries
-    a new one and the old one is invalidated. Anyone who refreshes must write
-    it back immediately, otherwise the next refresh uses a dead token and the
-    account can never mint a Codex access token again. Passing ``None`` leaves
-    a column alone; an empty string clears it.
-
-    Returns ``False`` when the email is unknown.
-    """
-    email = (email or "").strip().lower()
-    if not email:
-        return False
-    sets: list[str] = []
-    values: list[str] = []
-    for column, value in (
-        ("access_token", access_token),
-        ("refresh_token", refresh_token),
-        ("id_token", id_token),
-    ):
-        if value is not None:
-            sets.append(f"{column}=?")
-            values.append(str(value))
-    if not sets:
-        return False
-    with _lock, _db() as con:
-        row = con.execute("SELECT email FROM registered WHERE email=?", (email,)).fetchone()
-        if not row:
-            return False
-        values.append(email)
-        con.execute(f"UPDATE registered SET {', '.join(sets)} WHERE email=?", values)
-        con.commit()
-        return True
-
-
 def update_registered_session(
     email: str,
     *,
@@ -312,12 +270,25 @@ def update_registered_session(
     csrf_token: Optional[str] = None,
     session_json: Optional[str] = None,
 ) -> bool:
-    """In-place update of session/token columns without touching password, 2FA, or extra_json."""
+    """In-place update of session/token columns without touching password, 2FA, or extra_json.
+
+    注册凭证列的**唯一落库入口**（2026-12-07 起二合一：原 update_registered_tokens
+    是本函数的三字段子集，已并入）。
+
+    ⚠️ Codex refresh grant 会**轮换** refresh_token：刷新方（token_ops.
+    refresh_and_store_tokens）拿到新 RT 必须立刻从这里写回 —— 旧 RT 当场作废，
+    漏写库里就是死 token，下次刷新报 refresh_token_reused，号废。
+    None = 该列不动；空串 = 清空该列。
+
+    写 access/refresh/id token 任一列时自动盖 token_updated_at —— 轮换落库的
+    时间证据，token_ops 之外的调用方（重登完整链、导入）也一并受益。
+    """
     email = (email or "").strip().lower()
     if not email:
         return False
     sets: list[str] = []
     values: list[Optional[str]] = []
+    touched_tokens = False
     for column, value in (
         ("access_token", access_token),
         ("refresh_token", refresh_token),
@@ -330,12 +301,17 @@ def update_registered_session(
         if value is not None:
             sets.append(f"{column}=?")
             values.append(str(value))
+            if column in ("access_token", "refresh_token", "id_token"):
+                touched_tokens = True
     if session_json is not None:
         sets.append("session_json=?")
         cleaned = str(session_json).strip()
         values.append(cleaned or None)
     if not sets:
         return False
+    if touched_tokens:
+        sets.append("token_updated_at=?")
+        values.append(time.time())
     with _lock, _db() as con:
         row = con.execute("SELECT email FROM registered WHERE email=?", (email,)).fetchone()
         if not row:
@@ -687,7 +663,56 @@ def get_registered(email: str) -> Optional[dict]:
             return None
         out = dict(row)
     out["extra"] = _load_extra_json(out.pop("extra_json", None))
+    # 与 list_registered 的暴露形态统一：顶层 proxy（registered 表本身没有
+    # proxy 列，事实来源是 extra_json.proxy）。以前这里只有 extra["proxy"]
+    # 一种读法、列表接口只有 row["proxy"] 一种读法，两套消费代码各记一套，
+    # 新代码很容易拿错 —— 2026-12-07 统一成两种都能读。
+    out["proxy"] = str(out["extra"].get("proxy") or "").strip()
     return out
+
+
+def get_registered_fingerprint(email: str) -> Optional[dict]:
+    """读这个号粘住的指纹包装 ``{"fingerprint": {...}, "rotated_at": ts, "uses": n}``。
+
+    只做存取，不做策略（TTL / 封禁判断在 services.fingerprint_ops）。没存过或
+    存坏了返回 None —— 调用方据此走「首次生成」。
+    """
+    with _db() as con:
+        row = con.execute(
+            "SELECT fingerprint_json FROM registered WHERE email=?",
+            ((email or "").strip().lower(),),
+        ).fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        data = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("fingerprint"), dict):
+        return None
+    return data
+
+
+def set_registered_fingerprint(email: str, wrapper: dict) -> bool:
+    """写指纹包装。wrapper 需含 "fingerprint" dict；rotated_at/uses 缺省补齐。"""
+    email = (email or "").strip().lower()
+    if not email or not isinstance(wrapper, dict) or not isinstance(wrapper.get("fingerprint"), dict):
+        return False
+    payload = {
+        "fingerprint": wrapper["fingerprint"],
+        "rotated_at": float(wrapper.get("rotated_at") or time.time()),
+        "uses": int(wrapper.get("uses") or 0),
+    }
+    with _lock, _db() as con:
+        row = con.execute("SELECT email FROM registered WHERE email=?", (email,)).fetchone()
+        if not row:
+            return False
+        con.execute(
+            "UPDATE registered SET fingerprint_json=? WHERE email=?",
+            (json.dumps(payload, ensure_ascii=False), email),
+        )
+        con.commit()
+        return True
 
 
 def _release_proxy_rows_on(con, rows, *, update_registered: bool = True) -> int:

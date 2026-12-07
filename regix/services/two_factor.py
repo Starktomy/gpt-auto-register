@@ -36,6 +36,7 @@ import time
 import urllib.parse
 
 from regix.config import Config
+from regix.fingerprint.generator import pick_impersonate
 from regix.openai.auth_flow import AuthFlow
 
 logger = logging.getLogger("two_factor")
@@ -201,7 +202,17 @@ def bind_totp_2fa(
         return None
 
     try:
-        flow = AuthFlow(cfg, env_overrides=dict(env_overrides or {}))
+        # 指纹粘性（2026-12-07）：2FA 绑定是这个号的操作，沿用它存着的指纹；
+        # 取不到（没存过 / 到期 / 被封）才随机生成。
+        try:
+            from regix.services.fingerprint_ops import load_sticky_fingerprint
+
+            sticky_fp = load_sticky_fingerprint(str(email or ""))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[2fa] 读粘性指纹失败: %s", exc)
+            sticky_fp = None
+
+        flow = AuthFlow(cfg, env_overrides=dict(env_overrides or {}), fingerprint=sticky_fp)
 
         # OTP 水印：本条绑定链一开始就打，往后到的信都算「本轮的」。
         # 【为什么不卡在 authorize/continue 前一刻】实测 kj5bvjma7o：绑定挑战的码
@@ -378,7 +389,7 @@ def _server_mfa_enabled(row: dict, proxy: str = "") -> bool:
     try:
         from regix.http.client import create_http_session
 
-        session = create_http_session(proxy=proxy or None, impersonate="chrome110")
+        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
         response = session.get(
             "https://chatgpt.com/backend-api/accounts/mfa_info",
             headers={
