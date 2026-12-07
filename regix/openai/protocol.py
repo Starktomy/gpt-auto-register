@@ -212,8 +212,11 @@ class ProtocolMixin:
             query_params["login_hint"] = email
         if extra_params:
             for k, v in extra_params.items():
-                if v is not None:
-                    query_params[str(k)] = str(v)
+                key = str(k)
+                if v is None or v == "":
+                    query_params.pop(key, None)
+                else:
+                    query_params[key] = str(v)
         signin_url = f"https://chatgpt.com/api/auth/signin/openai?{urlencode(query_params)}"
         resp = self.session.post(
             signin_url,
@@ -759,17 +762,28 @@ class ProtocolMixin:
         Returns:
             服务端响应 dict，包含 continue_url 指向 callback
         """
-        headers = self._common_headers("https://auth.openai.com/mfa-challenge")
+        clean_id = (challenge_id or "").split("?", 1)[0].split("#", 1)[0].strip().strip("/")
+        mfa_url = f"https://auth.openai.com/mfa-challenge/{clean_id}"
+
+        sentinel_token, so_token = "", ""
+        did = str(getattr(self.result, "device_id", "") or "").strip()
+        if did:
+            try:
+                sentinel_token, so_token = self.get_sentinel_token_for_flow(did, "verify_mfa")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("verify_mfa sentinel 获取跳过: %s", exc)
+
+        headers = self._common_headers(mfa_url)
         headers["Content-Type"] = "application/json"
-        if self._last_sentinel_token:
-            headers["openai-sentinel-token"] = self._last_sentinel_token
-        if getattr(self, "_last_sentinel_so_token", ""):
-            headers["openai-sentinel-so-token"] = self._last_sentinel_so_token
+        if sentinel_token:
+            headers["openai-sentinel-token"] = sentinel_token
+        if so_token:
+            headers["openai-sentinel-so-token"] = so_token
 
         resp = self.session.post(
             "https://auth.openai.com/api/accounts/mfa/verify",
             headers=headers,
-            json={"code": totp_code, "type": "totp", "id": challenge_id},
+            json={"code": totp_code, "type": "totp", "id": clean_id},
             timeout=30,
         )
         self._trace_http("submit_mfa_totp", resp)
@@ -1093,6 +1107,7 @@ class ProtocolMixin:
         callback_url = ""
         max_hops = 12
         referer = "https://auth.openai.com/"
+        chose_account = False
 
         for i in range(max_hops):
             # 逐跳整页导航，头必须像浏览器：同 auth_oauth_init，旧版只发
@@ -1131,6 +1146,15 @@ class ProtocolMixin:
                             next_url = urljoin("https://auth.openai.com", next_url)
                         current_url = next_url
                         continue
+
+            if "/choose-an-account" in current_url and resp.status_code == 200 and not chose_account:
+                chose_account = True
+                next_url = self._choose_account_select(resp.text or "", current_url)
+                if next_url:
+                    if next_url.startswith("/"):
+                        next_url = urljoin("https://auth.openai.com", next_url)
+                    current_url = next_url
+                    continue
 
             if resp.status_code in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location", "")

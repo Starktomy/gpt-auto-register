@@ -288,30 +288,9 @@ class OAuthMixin:
 
         # mfa-challenge 分支（密码验证后需要 TOTP 2FA）
         if self._is_mfa_challenge_state(page_type, continue_url):
-            totp_secret = (self.result.totp_secret or "").strip()
-            if not totp_secret and self._account_callback:
-                # 从数据库加载凭证
-                try:
-                    cred = self._account_callback(email)
-                    if cred and cred.get("totp_secret"):
-                        totp_secret = cred["totp_secret"]
-                        self.result.totp_secret = totp_secret
-                        logger.info("已从数据库加载 totp_secret")
-                except Exception as e:
-                    logger.warning(f"account_callback 异常: {e}")
-            if not totp_secret:
-                logger.warning("进入 mfa-challenge 但没有 totp_secret，无法继续")
-                return continue_url or ""
-            # 从 continue_url 提取 challenge_id
-            challenge_id = continue_url.split("/")[-1] if "/mfa-challenge/" in continue_url else ""
-            if not challenge_id:
-                logger.warning("无法从 continue_url 提取 challenge_id")
-                return continue_url or ""
-            # 计算当前 TOTP 码并提交
-            totp_code = _totp_now(totp_secret)
-            logger.info(f"提交 TOTP 码进行 2FA 验证（challenge_id={challenge_id[:16]}...）")
-            mfa_resp = self.submit_mfa_totp(totp_code, challenge_id)
-            continue_url = self._normalize_continue_url(self._extract_continue_url_from_step(mfa_resp))
+            page_type, continue_url = self._solve_mfa_challenge_step(
+                step, continue_url, email
+            )
 
         need_otp = (page_type == "email_otp_verification") or ("/email-verification" in (continue_url or ""))
         if need_otp:
@@ -343,6 +322,9 @@ class OAuthMixin:
             )
             otp_resp = self.verify_otp(otp_code)
             continue_url = self._normalize_continue_url(self._extract_continue_url_from_step(otp_resp))
+            page_type, continue_url = self._solve_mfa_challenge_step(
+                otp_resp, continue_url, email
+            )
 
         # add-phone 分支（可选）：
         # 仅在配置了手机号与验证码获取方式时尝试自动推进

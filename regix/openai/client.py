@@ -496,9 +496,48 @@ class ClientMixin:
         except Exception as e:  # 兜底：宁可维持旧指纹也不要把流程搞崩
             logger.warning(f"client hints 同步失败（沿用旧指纹）: {e}")
         logger.warning(f"TLS 异常，切换指纹重试: impersonate={imp}, ua={self._ua[:60]}...")
-        self.session = create_http_session(
+        old_session = getattr(self, "session", None)
+        preserved_cookies: list[tuple[str, str, str, str]] = []
+        if old_session is not None:
+            try:
+                jar = getattr(old_session.cookies, "jar", None)
+                items = list(jar) if jar is not None else list(old_session.cookies)
+                for c in items:
+                    name = (getattr(c, "name", "") or "").strip()
+                    value = getattr(c, "value", "") or ""
+                    if not name:
+                        continue
+                    if (
+                        name.startswith("__cf")
+                        or name.startswith("_cf")
+                        or name in ("cf_clearance", "__cflb")
+                    ):
+                        continue
+                    domain = (getattr(c, "domain", "") or "").strip()
+                    path = (getattr(c, "path", "/") or "/").strip() or "/"
+                    preserved_cookies.append((name, value, domain, path))
+            except Exception:
+                pass
+
+        new_session = create_http_session(
             proxy=self.config.proxy, impersonate=imp, user_agent=self._ua,
         )
+        for name, value, domain, path in preserved_cookies:
+            try:
+                if domain:
+                    new_session.cookies.set(name, value, domain=domain, path=path)
+                else:
+                    new_session.cookies.set(name, value, path=path)
+            except Exception:
+                pass
+        if old_session is not None:
+            try:
+                close = getattr(old_session, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        self.session = new_session
         return True
 
     @staticmethod

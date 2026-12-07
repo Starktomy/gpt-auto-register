@@ -181,6 +181,28 @@ def _persist_flow_result(email: str, result: dict, row: dict) -> None:
         db.save_registered(payload)
 
 
+def _fetch_web_session_after_codex(flow: AuthFlow) -> None:
+    """When Codex OAuth succeeded on an authenticated auth.openai.com session,
+    silently complete chatgpt.com's NextAuth callback so session_token / session_json
+    are populated too, while preserving any Codex access_token already minted.
+    """
+    codex_at = str(getattr(flow.result, "access_token", "") or "").strip()
+    try:
+        csrf = flow.get_csrf_token()
+        auth_url = flow.get_auth_url(csrf, extra_params={"prompt": "", "screen_hint": ""})
+        auth_url = flow._drop_query_keys(auth_url, {"prompt"}) or auth_url
+        cb_url, _final_url = flow.follow_redirect_chain(auth_url)
+        if cb_url and "code=" in cb_url:
+            flow._consume_callback_for_session(cb_url)
+        flow.get_auth_session()
+        if codex_at:
+            flow.result.access_token = codex_at
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[codex-login] 补拿 web session 失败（不影响 AT/RT）: %s", exc)
+        if codex_at:
+            flow.result.access_token = codex_at
+
+
 def login_and_exchange(
     email: str,
     *,
@@ -242,6 +264,12 @@ def login_and_exchange(
             _close_flow_session(flow)
             raise CodexLoginError(f"Codex 授权失败: {exc}") from exc
         logger.warning("[codex-login] Codex 授权未完成: %s", exc)
+
+    if not str(flow.result.session_token or "").strip() and (
+        str(flow.result.refresh_token or "").strip()
+        or str(flow.result.access_token or "").strip()
+    ):
+        _fetch_web_session_after_codex(flow)
 
     result = flow.result.to_dict()
     refresh_token = str(result.get("refresh_token") or "").strip()

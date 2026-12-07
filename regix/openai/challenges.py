@@ -6,6 +6,7 @@ import re
 import subprocess
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,59 @@ class ChallengeMixin:
         pt = (page_type or "").strip().lower()
         cu = (continue_url or "").strip().lower()
         return (pt == "mfa_challenge") or ("/mfa-challenge/" in cu)
+
+    @staticmethod
+    def _extract_mfa_challenge_id(step, continue_url: str = "") -> str:
+        """Extract the bare MFA factor/challenge ID without query or fragment suffixes."""
+
+        def _clean(val) -> str:
+            s = str(val or "").strip()
+            if not s:
+                return ""
+            s = s.split("?", 1)[0].split("#", 1)[0].strip().strip("/")
+            return s
+
+        if isinstance(step, dict):
+            page = step.get("page")
+            payload = page.get("payload") if isinstance(page, dict) else None
+            if isinstance(payload, dict):
+                fid = _clean(payload.get("factor_id"))
+                if fid:
+                    return fid
+
+            factor_lists = []
+            if isinstance(payload, dict) and isinstance(payload.get("factors"), list):
+                factor_lists.append(payload.get("factors"))
+            cas = step.get("oai-client-auth-session")
+            if isinstance(cas, dict):
+                if isinstance(cas.get("mfa_challenge_factors"), list):
+                    factor_lists.append(cas.get("mfa_challenge_factors"))
+                if isinstance(cas.get("mfa_factors"), list):
+                    factor_lists.append(cas.get("mfa_factors"))
+
+            for factors in factor_lists:
+                for item in factors:
+                    if not isinstance(item, dict):
+                        continue
+                    if str(item.get("factor_type") or "").strip().lower() == "totp":
+                        fid = _clean(item.get("id"))
+                        if fid:
+                            return fid
+                for item in factors:
+                    if not isinstance(item, dict):
+                        continue
+                    fid = _clean(item.get("id"))
+                    if fid:
+                        return fid
+
+        path = urlparse(str(continue_url or "")).path or ""
+        if "/mfa-challenge/" in path:
+            tail = path.split("/mfa-challenge/", 1)[1]
+            for seg in tail.split("/"):
+                cleaned = _clean(seg)
+                if cleaned:
+                    return cleaned
+        return ""
 
     def _phone_headers(self, referer: str) -> dict:
         headers = self._common_headers(referer)

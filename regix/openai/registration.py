@@ -323,30 +323,9 @@ class RegistrationMixin:
 
                 # mfa-challenge 分支（密码验证后需要 TOTP 2FA）
                 if self._is_mfa_challenge_state(login_page_type, continue_url):
-                    totp_secret = (self.result.totp_secret or "").strip()
-                    if not totp_secret and self._account_callback:
-                        # 从数据库加载凭证
-                        try:
-                            cred = self._account_callback(email)
-                            if cred and cred.get("totp_secret"):
-                                totp_secret = cred["totp_secret"]
-                                self.result.totp_secret = totp_secret
-                                logger.info("已从数据库加载 totp_secret")
-                        except Exception as e:
-                            logger.warning(f"account_callback 异常: {e}")
-                    if not totp_secret:
-                        logger.warning("进入 mfa-challenge 但没有 totp_secret，无法继续")
-                    else:
-                        challenge_id = continue_url.split("/")[-1] if "/mfa-challenge/" in continue_url else ""
-                        if challenge_id:
-                            totp_code = _totp_now(totp_secret)
-                            logger.info(f"提交 TOTP 码进行 2FA 验证（challenge_id={challenge_id[:16]}...）")
-                            mfa_resp = self.submit_mfa_totp(totp_code, challenge_id)
-                            continue_url = self._normalize_continue_url(
-                                (mfa_resp or {}).get("continue_url", "") if isinstance(mfa_resp, dict) else ""
-                            )
-                        else:
-                            logger.warning("无法从 continue_url 提取 challenge_id")
+                    login_page_type, continue_url = self._solve_mfa_challenge_step(
+                        login_resp, continue_url, email
+                    )
 
                 # 部分账号密码校验后仍需 email otp（二次校验）
                 elif not continue_url or "/email-verification" in continue_url:
@@ -577,7 +556,18 @@ class RegistrationMixin:
             logger.warning("进入 mfa-challenge 但没有 totp_secret，无法继续")
             return page_type, continue_url
 
-        challenge_id = continue_url.split("/")[-1] if "/mfa-challenge/" in continue_url else ""
+        extractor = getattr(self, "_extract_mfa_challenge_id", None)
+        if callable(extractor):
+            challenge_id = extractor(step, continue_url)
+        elif "/mfa-challenge/" in continue_url:
+            challenge_id = (
+                continue_url.split("/mfa-challenge/", 1)[1]
+                .split("/", 1)[0]
+                .split("?", 1)[0]
+                .split("#", 1)[0]
+            )
+        else:
+            challenge_id = ""
         if not challenge_id:
             logger.warning("无法从 continue_url 提取 challenge_id")
             return page_type, continue_url
@@ -680,31 +670,9 @@ class RegistrationMixin:
 
                     # mfa-challenge 分支（密码验证后需要 TOTP 2FA）
                     if self._is_mfa_challenge_state(page_type, continue_url):
-                        totp_secret = (self.result.totp_secret or "").strip()
-                        if not totp_secret and self._account_callback:
-                            # 从数据库加载凭证
-                            try:
-                                cred = self._account_callback(email)
-                                if cred and cred.get("totp_secret"):
-                                    totp_secret = cred["totp_secret"]
-                                    self.result.totp_secret = totp_secret
-                                    logger.info("已从数据库加载 totp_secret")
-                            except Exception as e:
-                                logger.warning(f"account_callback 异常: {e}")
-                        if not totp_secret:
-                            logger.warning("进入 mfa-challenge 但没有 totp_secret，无法继续")
-                        else:
-                            challenge_id = continue_url.split("/")[-1] if "/mfa-challenge/" in continue_url else ""
-                            if challenge_id:
-                                totp_code = _totp_now(totp_secret)
-                                logger.info(f"提交 TOTP 码进行 2FA 验证（challenge_id={challenge_id[:16]}...）")
-                                mfa_resp = self.submit_mfa_totp(totp_code, challenge_id)
-                                page_type = (self._extract_page_type(mfa_resp) or "").lower()
-                                continue_url = self._normalize_continue_url(
-                                    self._extract_continue_url_from_step(mfa_resp)
-                                )
-                            else:
-                                logger.warning("无法从 continue_url 提取 challenge_id")
+                        page_type, continue_url = self._solve_mfa_challenge_step(
+                            login_resp, continue_url, email
+                        )
 
                 elif page_type == "email_otp_verification" or "/email-verification" in (continue_url or ""):
                     logger.info("登录分支: email_otp_verification")
@@ -758,7 +726,6 @@ class RegistrationMixin:
             )
             try:
                 otp_resp = self.verify_otp(otp_code)
-                self.fetch_client_auth_session_dump("post_verify_otp_protocol")
             except RuntimeError as e:
                 if any(code in str(e) for code in ("401", "409")):
                     logger.warning(f"OTP 首次验证失败，重发重试: {e}")
@@ -771,7 +738,6 @@ class RegistrationMixin:
                         issued_after=otp_sent_at,
                     )
                     otp_resp = self.verify_otp(otp_code)
-                    self.fetch_client_auth_session_dump("post_verify_otp_retry_protocol")
                 else:
                     raise
             continue_url = self._extract_continue_url_from_step(otp_resp)
@@ -808,12 +774,18 @@ class RegistrationMixin:
                 if normalized and normalized != final_url:
                     callback_url, final_url = self.follow_redirect_chain(normalized)
 
+        if (not refresh_only_mode) and callback_url:
+            logger.debug("消费 callback 触发 NextAuth Set-Cookie (session-token)")
+            self._consume_callback_for_session(callback_url)
+
         if not refresh_only_mode:
             self.get_auth_session()
 
         if callback_url or continue_url:
             self.fetch_client_auth_session_dump("pre_oauth_exchange_protocol")
-            self.oauth_token_exchange(callback_url or "", continue_url or "")
+            if self._env_flag("OAUTH_TOKEN_EXCHANGE_FROM_CALLBACK", "0") \
+                    and not self._env_flag("SKIP_OAUTH_TOKEN_EXCHANGE", "0"):
+                self.oauth_token_exchange(callback_url or "", continue_url or "")
             if (not self.result.refresh_token) and self._env_flag("OAUTH_CODEX_RT_EXCHANGE", "1"):
                 self.oauth_codex_rt_exchange(mail_provider=mail_provider)
             if (not self.result.refresh_token) and self._env_flag("OAUTH_SECONDARY_AUTHORIZE_EXCHANGE", "0"):

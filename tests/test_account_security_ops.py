@@ -492,3 +492,197 @@ def test_security_api_routes_and_cli_parser(monkeypatch, clean_db):
     assert parser.parse_args(["change-password", "a@b.com", "--mode", "reset"]).mode == "reset"
     assert parser.parse_args(["rotate-2fa", "a@b.com"]).command == "rotate-2fa"
     assert parser.parse_args(["disable-2fa", "a@b.com"]).command == "disable-2fa"
+
+
+def test_mfa_challenge_id_and_submit_strip_query(monkeypatch):
+    from regix.config import Config
+    from regix.openai.auth_flow import AuthFlow
+
+    flow = AuthFlow(Config())
+    try:
+        # 1) Extracts from step payload factor_id
+        cid1 = flow._extract_mfa_challenge_id(
+            {"page": {"payload": {"factor_id": "fac_123?auth_page=xyz"}}},
+            "https://auth.openai.com/mfa-challenge/fac_other?auth_page=xyz",
+        )
+        assert cid1 == "fac_123"
+
+        # 2) Extracts clean ID from continue_url with ?auth_page=...
+        cid2 = flow._extract_mfa_challenge_id(
+            {},
+            "https://auth.openai.com/mfa-challenge/6aef1c7a70c48191aae27564db92ccb8?auth_page=MbLkeE9FVq6B",
+        )
+        assert cid2 == "6aef1c7a70c48191aae27564db92ccb8"
+
+        # 3) submit_mfa_totp strips ?auth_page=..., uses verify_mfa sentinel, and skips GET
+        captured = {}
+        flow.result.device_id = "dev-123"
+        monkeypatch.setattr(
+            flow,
+            "get_sentinel_token_for_flow",
+            lambda did, flow_name: ("st-mfa", "so-mfa") if flow_name == "verify_mfa" else ("", ""),
+        )
+
+        def fake_get(*args, **kwargs):
+            raise AssertionError("submit_mfa_totp should not issue an extra GET to /mfa-challenge/")
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            captured["url"] = url
+            captured["headers"] = headers or {}
+            captured["json"] = json
+            return SimpleNamespace(
+                status_code=200,
+                text='{"continue_url": "https://chatgpt.com/"}',
+                headers={},
+                json=lambda: {"continue_url": "https://chatgpt.com/"},
+            )
+
+        orig_session = flow.session
+        flow.session = SimpleNamespace(get=fake_get, post=fake_post, close=orig_session.close)
+        try:
+            res = flow.submit_mfa_totp("123456", "6aef1c7a70c48191?auth_page=abc")
+        finally:
+            flow.session = orig_session
+        assert res["continue_url"] == "https://chatgpt.com/"
+        assert captured["url"] == "https://auth.openai.com/api/accounts/mfa/verify"
+        assert captured["json"] == {"code": "123456", "type": "totp", "id": "6aef1c7a70c48191"}
+        assert captured["headers"]["Referer"] == "https://auth.openai.com/mfa-challenge/6aef1c7a70c48191"
+        assert captured["headers"]["openai-sentinel-token"] == "st-mfa"
+    finally:
+        flow.session.close()
+
+
+def test_rotate_impersonate_session_preserves_non_cf_cookies(monkeypatch):
+    from regix.config import Config
+    from regix.openai.auth_flow import AuthFlow
+    import regix.openai.client as client_mod
+
+    flow = AuthFlow(Config())
+    try:
+        flow.session.cookies.set("__Secure-next-auth.state", "state-val", domain="chatgpt.com")
+        flow.session.cookies.set("__Host-next-auth.csrf-token", "csrf-val", domain="chatgpt.com")
+        flow.session.cookies.set("oai-did", "did-val", domain=".openai.com")
+        flow.session.cookies.set("__cf_bm", "cf-bm-val", domain=".auth.openai.com")
+        flow.session.cookies.set("cf_clearance", "cf-clear-val", domain=".chatgpt.com")
+
+        class _DummyJar(list):
+            pass
+
+        class _DummyCookies:
+            def __init__(self):
+                self.jar = _DummyJar()
+                self._map = {}
+
+            def set(self, name, value, domain=None, path="/"):
+                self._map[name] = value
+                self.jar.append(SimpleNamespace(name=name, value=value, domain=domain or "", path=path))
+
+            def get(self, name, default=""):
+                return self._map.get(name, default)
+
+        class _DummySession:
+            def __init__(self):
+                self.cookies = _DummyCookies()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(client_mod, "create_http_session", lambda **kw: _DummySession())
+        assert flow._rotate_impersonate_session() is True
+        assert flow.session.cookies.get("__Secure-next-auth.state") == "state-val"
+        assert flow.session.cookies.get("__Host-next-auth.csrf-token") == "csrf-val"
+        assert flow.session.cookies.get("oai-did") == "did-val"
+        assert flow.session.cookies.get("__cf_bm") == ""
+        assert flow.session.cookies.get("cf_clearance") == ""
+    finally:
+        flow.session.close()
+
+
+def test_codex_drive_login_solves_mfa_after_otp(monkeypatch):
+    from regix.config import Config
+    from regix.openai.auth_flow import AuthFlow
+
+    flow = AuthFlow(Config())
+    try:
+        flow.result.email = "2fa@example.com"
+        flow.result.totp_secret = "JBSWY3DPEHPK3PXP"
+        flow.result.device_id = "dev-1"
+
+        monkeypatch.setattr(flow, "get_sentinel_token", lambda did: "sent-1")
+        monkeypatch.setattr(
+            flow,
+            "authorize_continue",
+            lambda **kw: {
+                "page": {"type": "email_otp_verification"},
+                "continue_url": "https://auth.openai.com/email-verification",
+            },
+        )
+        monkeypatch.setattr(flow, "kickoff_otp_delivery", lambda mode: True)
+        monkeypatch.setattr(
+            flow,
+            "verify_otp",
+            lambda code: {
+                "page": {
+                    "type": "mfa_challenge",
+                    "payload": {"factor_id": "fac_999"},
+                },
+                "continue_url": "https://auth.openai.com/mfa-challenge/fac_999?auth_page=tok",
+            },
+        )
+        mfa_calls = []
+        monkeypatch.setattr(
+            flow,
+            "submit_mfa_totp",
+            lambda code, cid: (
+                mfa_calls.append((code, cid)) or {"continue_url": "https://auth.openai.com/consent"}
+            ),
+        )
+        fake_mail = SimpleNamespace(wait_for_otp=lambda *a, **kw: "654321")
+        out = flow._codex_drive_login_from_log_in(mail_provider=fake_mail)
+        assert out == "https://auth.openai.com/consent"
+        assert len(mfa_calls) == 1
+        assert len(mfa_calls[0][0]) == 6
+        assert mfa_calls[0][1] == "fac_999"
+    finally:
+        flow.session.close()
+
+
+def test_fetch_web_session_after_codex_preserves_codex_at(monkeypatch):
+    from regix.config import Config
+    from regix.openai.auth_flow import AuthFlow
+    from regix.services.codex_login import _fetch_web_session_after_codex
+
+    flow = AuthFlow(Config())
+    try:
+        flow.result.access_token = "codex-at-123"
+        monkeypatch.setattr(flow, "get_csrf_token", lambda: "csrf-1")
+        monkeypatch.setattr(
+            flow,
+            "get_auth_url",
+            lambda csrf, extra_params=None: "https://auth.openai.com/oauth/authorize?prompt=login&client_id=app_1",
+        )
+        seen_urls = []
+        monkeypatch.setattr(
+            flow,
+            "follow_redirect_chain",
+            lambda url: (seen_urls.append(url) or ("https://chatgpt.com/api/auth/callback/openai?code=abc", "https://chatgpt.com/")),
+        )
+        consumed = []
+        monkeypatch.setattr(flow, "_consume_callback_for_session", lambda url: consumed.append(url) or True)
+
+        def fake_get_auth_session():
+            flow.result.session_token = "st-web-123"
+            flow.result.session_json = '{"accessToken":"web-at"}'
+            flow.result.access_token = "web-at"
+            return "st-web-123", "web-at"
+
+        monkeypatch.setattr(flow, "get_auth_session", fake_get_auth_session)
+        _fetch_web_session_after_codex(flow)
+
+        assert seen_urls == ["https://auth.openai.com/oauth/authorize?client_id=app_1"]
+        assert consumed == ["https://chatgpt.com/api/auth/callback/openai?code=abc"]
+        assert flow.result.session_token == "st-web-123"
+        assert flow.result.session_json == '{"accessToken":"web-at"}'
+        assert flow.result.access_token == "codex-at-123"
+    finally:
+        flow.session.close()
