@@ -97,6 +97,7 @@ class PaymentLinkReq(BaseModel):
     promo_campaign_id: str = Field("", description="官方试用活动 id，例如 plus-1-month-free")
     proxy: str = Field("", description="代理；留空则用该号注册时的代理")
     auto_proxy: bool = Field(False, description="是否用 proxykit 按结账国家自动匹配 sticky 出口代理")
+    auto_relogin: bool = Field(False, description="遇到 401/RT 失效时是否自动重登并重试")
 
 
 class CardPayReq(BaseModel):
@@ -130,6 +131,7 @@ class CardPayReq(BaseModel):
                     "直连等价物）",
     )
     poll: bool = Field(True, description="confirm 后是否轮询 checkout 终态")
+    auto_relogin: bool = Field(False, description="遇到 401/RT 失效时是否自动重登并重试")
 
 
 class CardPayStatusReq(BaseModel):
@@ -258,6 +260,7 @@ def api_payment_link(req: PaymentLinkReq):
             proxy=req.proxy,
             link_type=req.link_type,
             auto_proxy=bool(req.auto_proxy),
+            auto_relogin=bool(req.auto_relogin),
         )
     except PaymentLinkError as exc:
         message = _ERROR_MESSAGES.get(exc.code, exc.code)
@@ -299,6 +302,7 @@ def api_payment_card(req: CardPayReq):
             promo_campaign_id=req.promo_campaign_id,
             proxy=req.proxy,
             auto_proxy=bool(req.auto_proxy),
+            auto_relogin=bool(req.auto_relogin),
             checkout_id=req.checkout_id,
             poll=bool(req.poll),
         )

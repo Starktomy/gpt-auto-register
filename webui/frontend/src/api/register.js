@@ -37,16 +37,31 @@ export const updateRegisteredProxy = (payload) =>
 export const bindTotp = (payload) =>
   http.post('/api/registered/bind_2fa', payload, { timeout: 300000 })
 
-export const importRegisteredAccounts = (text) =>
-  http.post('/api/registered/import', { text }, { timeout: 120000 })
+export const rotateTotp = (payload) =>
+  http.post('/api/registered/rotate_2fa', payload, { timeout: 300000 })
+
+export const disableTotp = (payload) =>
+  http.post('/api/registered/disable_2fa', payload, { timeout: 300000 })
+
+export const getTotpCode = (email) =>
+  http.get(`/api/registered/${encodeURIComponent(email)}/totp_code`)
+
+export const reloginRegistered = (payload) =>
+  http.post('/api/registered/relogin', payload, { timeout: 300000 })
+
+export const changePassword = (payload) =>
+  http.post('/api/registered/change_password', payload, { timeout: 300000 })
+
+export const importRegisteredAccounts = (text, defaultProxy = '') =>
+  http.post('/api/registered/import', { text, default_proxy: defaultProxy }, { timeout: 120000 })
 
 export { bulkDeleteAccounts } from './accounts'
 
 export const listExportFormats = () => http.get('/api/registered/export/formats')
 export const exportRegistered = (payload) => http.post('/api/registered/export', payload)
 
-export const checkPlus = (emails, proxy = '') =>
-  http.post('/api/registered/check_plus', { emails, proxy }, { timeout: 180000 })
+export const checkPlus = (emails, proxy = '', autoRelogin = false) =>
+  http.post('/api/registered/check_plus', { emails, proxy, auto_relogin: autoRelogin }, { timeout: 300000 })
 
 export const exportToPanel = (email, targets) =>
   http.post('/api/registered/export_to_panel', { email, targets }, { timeout: 120000 })

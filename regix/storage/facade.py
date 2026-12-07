@@ -78,6 +78,7 @@ from .proxies import (
     update_proxy,
 )
 from .registered import (
+    clear_registered_totp,
     count_registered,
     delete_all_registered,
     delete_registered,
@@ -95,6 +96,7 @@ from .registered import (
     save_totp_early,
     update_plus_check,
     update_registered_proxy,
+    update_registered_session,
     update_registered_tokens,
     update_registered_manual,
 )
@@ -135,6 +137,7 @@ __all__ = [
     "claim_reusable_remail_order",
     "clear_cards",
     "clear_proxies",
+    "clear_registered_totp",
     "count_accounts",
     "count_registered",
     "count_remail_orders",
@@ -224,6 +227,7 @@ __all__ = [
     "update_card",
     "update_plus_check",
     "update_registered_proxy",
+    "update_registered_session",
     "update_registered_tokens",
     "update_proxy",
     "update_registered_manual",

@@ -200,7 +200,7 @@ def delete_remail_orders(order_nos: list[str]) -> int:
         return total
 
 
-def find_remail_order_by_email(email: str) -> Optional[dict]:
+def find_remail_order_by_email(email: str, *, with_token: bool = False) -> Optional[dict]:
     with _db() as con:
         cur = con.execute(
             "SELECT * FROM remail_orders WHERE email=? ORDER BY received_at DESC LIMIT 1",
@@ -210,8 +210,9 @@ def find_remail_order_by_email(email: str) -> Optional[dict]:
         if not row:
             return None
         d = dict(row)
-    d["has_token"] = bool(d.get("service_token"))
-    d.pop("service_token", None)
+    if not with_token:
+        d["has_token"] = bool(d.get("service_token"))
+        d.pop("service_token", None)
     return d
 
 

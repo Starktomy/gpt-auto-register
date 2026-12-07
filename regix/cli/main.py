@@ -354,6 +354,61 @@ def cmd_bind_2fa(args: argparse.Namespace) -> int:
     return 0 if info.get("ok") else 1
 
 
+def cmd_relogin(args: argparse.Namespace) -> int:
+    """Re-login an existing registered account and persist fresh tokens."""
+    from regix.services.codex_login import CodexLoginError, relogin_account
+
+    try:
+        info = relogin_account(
+            args.email,
+            proxy=args.proxy,
+            otp_timeout=args.otp_timeout,
+            force_full_login=bool(args.force),
+        )
+    except CodexLoginError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    _print_json(info, show_secrets=args.show_secrets)
+    return 0
+
+
+def cmd_change_password(args: argparse.Namespace) -> int:
+    """Change or reset an OpenAI account's password."""
+    from regix.services.password_change import PasswordChangeError, change_account_password
+
+    try:
+        info = change_account_password(
+            args.email,
+            new_password=args.password or "",
+            mode=args.mode,
+            proxy=args.proxy,
+            otp_timeout=args.otp_timeout,
+        )
+    except PasswordChangeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    _print_json(info, show_secrets=args.show_secrets)
+    return 0
+
+
+def cmd_rotate_2fa(args: argparse.Namespace) -> int:
+    """Rotate (replace) TOTP 2FA secret for a registered account."""
+    from regix.services.two_factor import rotate_totp_2fa
+
+    info = rotate_totp_2fa(args.email, proxy=args.proxy, otp_timeout=args.otp_timeout)
+    _print_json(info, show_secrets=args.show_secrets)
+    return 0 if info.get("ok") else 1
+
+
+def cmd_disable_2fa(args: argparse.Namespace) -> int:
+    """Disable TOTP 2FA for a registered account."""
+    from regix.services.two_factor import disable_totp_2fa
+
+    info = disable_totp_2fa(args.email, proxy=args.proxy, otp_timeout=args.otp_timeout)
+    _print_json(info, show_secrets=args.show_secrets)
+    return 0 if info.get("ok") else 1
+
+
 def cmd_set_proxy(args: argparse.Namespace) -> int:
     """Set (or clear) the proxy stored for one registered account."""
     ok = db.update_registered_proxy(args.email, args.proxy or "")
@@ -532,6 +587,37 @@ def build_parser() -> argparse.ArgumentParser:
     bind_2fa.add_argument("--otp-timeout", type=int, default=180)
     _add_common_output(bind_2fa)
     bind_2fa.set_defaults(func=cmd_bind_2fa)
+
+    relogin = sub.add_parser("relogin", help="重登已注册账号并刷新凭证（401 失效修复）")
+    relogin.add_argument("email", help="已注册账号的邮箱")
+    relogin.add_argument("--force", action="store_true", help="跳过 RT/ST 快刷新，强制走完整登录")
+    relogin.add_argument("--proxy", default="", help="代理；留空则用该号当前的代理")
+    relogin.add_argument("--otp-timeout", type=int, default=180)
+    _add_common_output(relogin)
+    relogin.set_defaults(func=cmd_relogin)
+
+    change_pw = sub.add_parser("change-password", help="一键更换或重置 OpenAI 账号密码")
+    change_pw.add_argument("email", help="已注册账号的邮箱")
+    change_pw.add_argument("--password", default="", help="新密码（>=12位）；留空自动生成")
+    change_pw.add_argument("--mode", choices=("auto", "reauth", "reset"), default="auto")
+    change_pw.add_argument("--proxy", default="", help="代理；留空则用该号当前的代理")
+    change_pw.add_argument("--otp-timeout", type=int, default=180)
+    _add_common_output(change_pw)
+    change_pw.set_defaults(func=cmd_change_password)
+
+    rotate_2fa = sub.add_parser("rotate-2fa", help="更换已注册账号的 TOTP 2FA secret")
+    rotate_2fa.add_argument("email", help="已注册账号的邮箱")
+    rotate_2fa.add_argument("--proxy", default="", help="代理；留空则用该号当前的代理")
+    rotate_2fa.add_argument("--otp-timeout", type=int, default=180)
+    _add_common_output(rotate_2fa)
+    rotate_2fa.set_defaults(func=cmd_rotate_2fa)
+
+    disable_2fa = sub.add_parser("disable-2fa", help="关闭已注册账号的 TOTP 2FA")
+    disable_2fa.add_argument("email", help="已注册账号的邮箱")
+    disable_2fa.add_argument("--proxy", default="", help="代理；留空则用该号当前的代理")
+    disable_2fa.add_argument("--otp-timeout", type=int, default=180)
+    _add_common_output(disable_2fa)
+    disable_2fa.set_defaults(func=cmd_disable_2fa)
 
     set_proxy = sub.add_parser("set-proxy", help="设置某个已注册账号的代理（留空=直连）")
     set_proxy.add_argument("email", help="已注册账号的邮箱")

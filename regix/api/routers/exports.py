@@ -159,23 +159,24 @@ class UpdateCredReq(BaseModel):
 class ImportRegisteredReq(BaseModel):
     text: str = Field(
         ...,
-        description="每行一个账号。支持 JSON，或 "
-                    "email----password----2FA----access_token----refresh_token----session_token----id_token",
+        description="每行一个账号。支持 JSON、/api/auth/session dump 或 ---- 分隔格式",
     )
+    default_proxy: str = Field("", description="默认代理；导入行未自带 proxy 时使用")
 
 
 @router.post("/api/registered/import")
 def api_import_registered(req: ImportRegisteredReq):
     """Import already-registered credentials so payment links can use them.
 
-    This does not touch the mailbox pool: it writes ``registered`` rows only.
-    One invalid line rejects the whole batch (422 with per-line reasons), the
-    same contract as the mailbox import.
+    This does not touch the mailbox pool: it writes ``registered`` rows only
+    (and links mailbox pickup credentials to ``outlook_accounts`` as ``done``
+    when provided). One invalid line rejects the whole batch (422 with per-line
+    reasons), the same contract as the mailbox import.
     """
     from ...services.account_import import RegisteredImportError, parse_registered_import
 
     try:
-        rows = parse_registered_import(req.text)
+        rows = parse_registered_import(req.text, default_proxy=req.default_proxy)
     except RegisteredImportError as exc:
         return JSONResponse(
             status_code=422,
@@ -184,7 +185,8 @@ def api_import_registered(req: ImportRegisteredReq):
     result = db.import_registered_accounts(rows)
     logger.info(
         f"[registered] 导入账号 parsed={len(rows)} "
-        f"inserted={result['inserted']} updated={result['updated']}"
+        f"inserted={result['inserted']} updated={result['updated']} "
+        f"mail_linked={result.get('mail_linked', 0)}"
     )
     return {"ok": True, "parsed": len(rows), **result}
 
@@ -293,12 +295,209 @@ def api_bind_2fa(req: Bind2FAReq):
     }
 
 
+@router.post("/api/registered/rotate_2fa")
+def api_rotate_2fa(req: Bind2FAReq):
+    """Replace an account's TOTP 2FA secret with a newly enrolled one."""
+    from ...services.two_factor import rotate_totp_2fa
+
+    email = (req.email or "").strip().lower()
+    if not email:
+        raise HTTPException(400, "email 不能为空")
+    row = db.get_registered(email)
+    if not row:
+        raise HTTPException(404, f"未找到已注册账号: {email}")
+    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+    effective_proxy = (req.proxy or "").strip() or str(extra.get("proxy") or "").strip()
+
+    info = rotate_totp_2fa(email, proxy=effective_proxy, otp_timeout=int(req.otp_timeout or 180))
+    if not info.get("ok"):
+        reason = str(info.get("reason") or "unknown")
+        messages = {
+            "password_missing": "该号没有密码，无法程序化更换 2FA",
+            "login_failed": "重登失败，无法更换 2FA",
+            "disable_failed": "卸载旧 2FA 失败，原 secret 已保留",
+            "disabled_but_enroll_failed": "旧 2FA 已卸载，但新 2FA 申请失败；本地旧 secret 已清理",
+            "activate_failed": "新 2FA 激活失败，新 secret 已先落库，请查看凭证",
+            "not_found": "未找到该账号",
+        }
+        raise HTTPException(400, messages.get(reason, f"更换 2FA 失败: {reason}"))
+    return {
+        "ok": True,
+        "email": email,
+        "totp_secret": info.get("totp_secret", ""),
+        "factor_id": info.get("factor_id", ""),
+        "rotated": bool(info.get("rotated")),
+    }
+
+
+@router.post("/api/registered/disable_2fa")
+def api_disable_2fa(req: Bind2FAReq):
+    """Disable TOTP 2FA on OpenAI and clear local secret."""
+    from ...services.two_factor import disable_totp_2fa
+
+    email = (req.email or "").strip().lower()
+    if not email:
+        raise HTTPException(400, "email 不能为空")
+    row = db.get_registered(email)
+    if not row:
+        raise HTTPException(404, f"未找到已注册账号: {email}")
+    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+    effective_proxy = (req.proxy or "").strip() or str(extra.get("proxy") or "").strip()
+
+    info = disable_totp_2fa(email, proxy=effective_proxy, otp_timeout=int(req.otp_timeout or 180))
+    if not info.get("ok"):
+        reason = str(info.get("reason") or "unknown")
+        messages = {
+            "password_missing": "该号没有密码，无法程序化关闭 2FA",
+            "login_failed": "重登失败，无法关闭 2FA",
+            "disable_failed": "关闭 2FA 失败，原 secret 已保留",
+            "not_found": "未找到该账号",
+        }
+        raise HTTPException(400, messages.get(reason, f"关闭 2FA 失败: {reason}"))
+    return {"ok": True, "email": email, "already_disabled": bool(info.get("already_disabled"))}
+
+
+@router.get("/api/registered/{email}/totp_code")
+def api_get_totp_code(email: str):
+    """Return the current 6-digit TOTP code and remaining seconds for an account."""
+    from ...services.two_factor import get_totp_code
+
+    info = get_totp_code(email)
+    if not info.get("ok"):
+        reason = str(info.get("reason") or "unknown")
+        if reason == "not_found":
+            raise HTTPException(404, f"未找到已注册账号: {email}")
+        if reason == "no_totp":
+            raise HTTPException(400, "该账号未绑定 2FA secret")
+        raise HTTPException(400, reason)
+    return info
+
+
+class ReloginReq(BaseModel):
+    emails: list[str] = Field(..., description="要重登的邮箱列表")
+    proxy: str = Field("", description="代理；留空则用各账号原代理")
+    otp_timeout: int = Field(180, description="等待邮件验证码秒数")
+    force_full_login: bool = Field(False, description="是否跳过 RT/ST 快刷新，强制走完整登录")
+    recheck_plus: bool = Field(True, description="重登成功后是否顺带重检 Plus 状态")
+
+
+@router.post("/api/registered/relogin")
+def api_relogin_registered(req: ReloginReq):
+    """Re-login one or more registered accounts (handles 401 token invalidation)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ...services.codex_login import CodexLoginError, relogin_account
+    from ...services.plan_check import check_registered_plan
+
+    normalized_emails = [
+        e for e in dict.fromkeys(str(x or "").strip().lower() for x in (req.emails or []))
+        if e
+    ]
+    if not normalized_emails:
+        raise HTTPException(400, "emails 不能为空")
+
+    explicit_proxy = (req.proxy or "").strip()
+
+    def _relogin_one(normalized: str) -> tuple[str, dict]:
+        row = db.get_registered(normalized)
+        if not row:
+            return normalized, {"ok": False, "error": "未找到该账号"}
+        extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+        effective_proxy = explicit_proxy or str(extra.get("proxy") or "").strip()
+        try:
+            res = relogin_account(
+                normalized,
+                proxy=effective_proxy,
+                otp_timeout=int(req.otp_timeout or 180),
+                force_full_login=bool(req.force_full_login),
+                require_refresh_token=False,
+            )
+            if req.recheck_plus:
+                res["plus_check"] = check_registered_plan(
+                    normalized,
+                    proxy_url=effective_proxy,
+                    auto_relogin=False,
+                )
+            return normalized, res
+        except CodexLoginError as exc:
+            return normalized, {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return normalized, {"ok": False, "error": f"重登异常: {exc}"}
+
+    results: dict[str, dict] = {}
+    if len(normalized_emails) == 1:
+        k, v = _relogin_one(normalized_emails[0])
+        results[k] = v
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(normalized_emails))) as ex:
+            for k, v in ex.map(_relogin_one, normalized_emails):
+                results[k] = v
+    return {"ok": True, "results": results}
+
+
+class ChangePasswordReq(BaseModel):
+    email: str = Field(..., description="要换密的已注册账号邮箱")
+    new_password: str = Field("", description="新密码（>=12位）；留空自动生成 16 位强密码")
+    mode: str = Field("auto", description="auto / reauth / reset")
+    proxy: str = Field("", description="代理；留空则用该号当前代理")
+    otp_timeout: int = Field(180, description="等待邮件验证码秒数")
+    also_rotate_2fa: bool = Field(False, description="换密成功后是否同时绑定/更换 2FA")
+
+
+@router.post("/api/registered/change_password")
+def api_change_password(req: ChangePasswordReq):
+    """One-click change or reset OpenAI password, optionally rotating 2FA."""
+    from ...services.password_change import PasswordChangeError, change_account_password
+    from ...services.two_factor import rotate_totp_2fa
+
+    email = (req.email or "").strip().lower()
+    if not email:
+        raise HTTPException(400, "email 不能为空")
+    row = db.get_registered(email)
+    if not row:
+        raise HTTPException(404, f"未找到已注册账号: {email}")
+    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+    effective_proxy = (req.proxy or "").strip() or str(extra.get("proxy") or "").strip()
+
+    try:
+        pw_res = change_account_password(
+            email,
+            new_password=req.new_password,
+            mode=req.mode,
+            proxy=effective_proxy,
+            otp_timeout=int(req.otp_timeout or 180),
+            refresh_tokens=True,
+        )
+    except PasswordChangeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"换密失败: {exc}") from exc
+
+    out = dict(pw_res)
+    if req.also_rotate_2fa:
+        tfa = rotate_totp_2fa(
+            email,
+            proxy=effective_proxy,
+            otp_timeout=int(req.otp_timeout or 180),
+        )
+        if tfa.get("ok"):
+            out["totp_secret"] = tfa.get("totp_secret", "")
+            out["factor_id"] = tfa.get("factor_id", "")
+            out["totp_rotated"] = True
+        else:
+            out["totp_rotated"] = False
+            out["totp_error"] = str(tfa.get("reason") or "2FA 更换失败")
+    return out
+
+
 # ──────────────────────── 套餐 / Plus 试用资格检查 ────────────────────────
 
 
 class CheckPlusReq(BaseModel):
     emails: list[str] = Field(..., description="要检查的邮箱列表")
     proxy: str = Field("", description="查询代理，留空直连")
+    auto_relogin: bool = Field(False, description="遇到 401/token 过期时自动重登并重试")
+    otp_timeout: int = Field(180, description="自动重登等待邮件验证码秒数")
 
 
 @router.post("/api/registered/check_plus")
@@ -327,6 +526,8 @@ def api_check_plus(req: CheckPlusReq):
             normalized,
             cred=row or None,
             proxy_url=effective_proxy,
+            auto_relogin=bool(req.auto_relogin),
+            otp_timeout=int(req.otp_timeout or 180),
         )
 
     results: dict[str, dict] = {}

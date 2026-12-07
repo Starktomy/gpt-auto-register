@@ -1,32 +1,20 @@
-"""Mint a Codex refresh token for an account that does not have one.
+"""Mint a Codex refresh token or re-login an existing account.
 
-Why this exists
----------------
-The ChatGPT checkout endpoint only accepts an access token that was minted by
-the **Codex client**. An account registered without the Codex chain has no
-``refresh_token``, so the only token in the database is the web-session one,
-and the payments API answers::
-
-    HTTP 400 {"detail": "Our systems have detected unusual activity. ..."}
-
-which looks like an account-level fraud block but is only a token-flavour
-problem. Measured 2026-11-07 on the same account: web-session token -> 400,
-Codex token -> 200 (checkout session created).
-
-So for those accounts the fix is to log the account back in and run the Codex
-authorization once, which mints a refresh token. The flow reuses the existing
-login chain (``run_protocol_login``) plus the Codex OAuth exchange
-(``oauth_codex_rt_exchange``); the mailbox is still readable through the pool
-row, so a verification mail can be fetched when the login asks for one.
+Supports both fast refresh paths (Codex ``refresh_token`` / ChatGPT
+``session_token``) and full protocol login (password + optional TOTP 2FA +
+mailbox OTP across ``outlook``, ``imap``, ``icloud_relay``, ``remail``, and
+``cf_temp``).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Optional
 
 from regix.config import Config
 from regix.openai.auth_flow import AuthFlow
+from regix.openai.codex_token import refresh_codex_token
 from regix.providers.sms.provider import PhoneCallbackController
 from regix.storage import facade as db
 
@@ -37,19 +25,88 @@ class CodexLoginError(RuntimeError):
     """Re-login failed; the account row was left untouched."""
 
 
-def build_mail_provider(email: str):
+class _NoMailboxProvider:
+    """Placeholder mailbox used when an account has password/2FA and might not need email OTP."""
+
+    kind = "none"
+    pooled = False
+    ephemeral = False
+
+    def __init__(self, email: str) -> None:
+        self.email = email
+        self.last_persona = None
+
+    def create_mailbox(self) -> str:
+        return self.email
+
+    def peek_otp(self, _email_addr: str, **_kwargs) -> Optional[str]:
+        return None
+
+    def wait_for_otp(self, _email_addr: str, **_kwargs) -> str:
+        raise CodexLoginError(
+            f"OpenAI 要求邮箱验证码，但 {self.email} 没有可用的收件邮箱凭证"
+        )
+
+
+def build_mail_provider(email: str, *, allow_missing: bool = False):
     from regix.providers.mail import MailProviderError, create_mail_provider
 
-    row = db.get_account(email)
-    if not row:
-        raise CodexLoginError(f"号池里没有 {email}，取不到验证码用的邮箱凭证")
-    kind = (row.get("kind") or "outlook").strip().lower()
-    if kind not in {"outlook", "imap"}:
-        raise CodexLoginError(f"暂只支持 outlook / imap 号池重登（当前是 {kind}）")
-    try:
-        return create_mail_provider(kind, db.get_mail_settings(), row)
-    except (MailProviderError, ValueError) as exc:
-        raise CodexLoginError(f"构造 {kind} 邮箱客户端失败: {exc}") from exc
+    normalized = str(email or "").strip().lower()
+    settings = db.get_mail_settings()
+
+    row = db.get_account(normalized)
+    if row:
+        kind = (row.get("kind") or "outlook").strip().lower()
+        if kind in {"outlook", "imap", "icloud_relay"}:
+            try:
+                return create_mail_provider(kind, settings, row)
+            except (MailProviderError, ValueError) as exc:
+                raise CodexLoginError(f"构造 {kind} 邮箱客户端失败: {exc}") from exc
+        if not allow_missing:
+            raise CodexLoginError(
+                f"暂只支持 outlook / imap / icloud_relay 号池重登（当前是 {kind}）"
+            )
+
+    order = db.find_remail_order_by_email(normalized, with_token=True)
+    if order and str(order.get("service_token") or "").strip():
+        from regix.providers.mail.remail import RemailMailProvider
+
+        api_base = str(settings.get("remail_api_base") or "https://remail.aishop6.com").strip()
+        api_key = str(settings.get("remail_api_key") or "").strip() or "pickup-only"
+        try:
+            pid = int(order.get("project_id") or settings.get("remail_project_id") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        provider = RemailMailProvider(
+            api_base=api_base,
+            api_key=api_key,
+            project_id=pid,
+            email_suffix=str(order.get("suffix") or settings.get("remail_email_suffix") or "outlook"),
+            service_mode=str(order.get("service_mode") or "purchase"),
+            supply_policy=str(order.get("supply_policy") or "private_first"),
+        )
+        provider._email = normalized
+        provider._service_token = str(order["service_token"]).strip()
+        provider._order_no = str(order.get("order_no") or "").strip()
+        return provider
+
+    cf_api_url = str(settings.get("cf_api_url") or "").strip()
+    cf_domain = str(settings.get("cf_domain") or "").strip().lower()
+    if cf_api_url and cf_domain and normalized.endswith(f"@{cf_domain}"):
+        from regix.providers.mail.cf_temp import CFTempEmailProvider
+
+        cf_token = str(settings.get("cf_admin_token") or "").strip()
+        provider = CFTempEmailProvider(
+            api_url=cf_api_url,
+            admin_token=cf_token,
+            domain=cf_domain,
+        )
+        provider._current_email = normalized
+        return provider
+
+    if allow_missing:
+        return _NoMailboxProvider(normalized)
+    raise CodexLoginError(f"号池里没有 {normalized}，取不到验证码用的邮箱凭证")
 
 
 def _build_sms_callback() -> Optional[PhoneCallbackController]:
@@ -73,48 +130,89 @@ def _build_sms_callback() -> Optional[PhoneCallbackController]:
         return None
 
 
+def _close_flow_session(flow) -> None:
+    try:
+        session = getattr(flow, "session", None)
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
+    except Exception:
+        pass
+
+
+def _persist_flow_result(email: str, result: dict, row: dict) -> None:
+    access_token = str(result.get("access_token") or "").strip()
+    refresh_token = str(result.get("refresh_token") or "").strip()
+    id_token = str(result.get("id_token") or "").strip()
+    session_token = str(result.get("session_token") or "").strip()
+    cookie_header = str(result.get("cookie_header") or "").strip()
+    device_id = str(result.get("device_id") or "").strip()
+    csrf_token = str(result.get("csrf_token") or "").strip()
+    session_json = str(result.get("session_json") or "").strip()
+
+    updated = db.update_registered_session(
+        email,
+        access_token=access_token or None,
+        refresh_token=refresh_token or None,
+        id_token=id_token or None,
+        session_token=session_token or None,
+        cookie_header=cookie_header or None,
+        device_id=device_id or None,
+        csrf_token=csrf_token or None,
+        session_json=session_json or None,
+    )
+    if not updated:
+        payload = {
+            "email": email,
+            "password": str(row.get("password") or ""),
+            "access_token": access_token or str(row.get("access_token") or ""),
+            "session_token": session_token or str(row.get("session_token") or ""),
+            "refresh_token": refresh_token or str(row.get("refresh_token") or ""),
+            "id_token": id_token or str(row.get("id_token") or ""),
+            "cookie_header": cookie_header or str(row.get("cookie_header") or ""),
+            "device_id": device_id or str(row.get("device_id") or ""),
+            "csrf_token": csrf_token or str(row.get("csrf_token") or ""),
+            "totp_secret": str(row.get("totp_secret") or ""),
+            "totp_factor_id": str(row.get("totp_factor_id") or ""),
+            "session_json": session_json or str(row.get("session_json") or ""),
+        }
+        if isinstance(row.get("extra"), dict):
+            payload.update(row["extra"])
+        db.save_registered(payload)
+
+
 def login_and_exchange(
     email: str,
     *,
     proxy: str = "",
     otp_timeout: int = 180,
     save: bool = True,
+    require_refresh_token: bool = True,
 ) -> tuple[AuthFlow, dict, dict]:
     """Log an existing account back in and run the Codex OAuth exchange.
 
-    Returns ``(flow, result, row)``. The caller gets the live ``AuthFlow`` so
-    it can keep using the fresh session (the 2FA binding needs it): the
-    enroll endpoint requires a recently-authenticated session, and only an
-    authorization-code exchange produces one.
-
-    With ``save=True`` the rotated tokens are written back to the database.
+    Returns ``(flow, result, row)``. With ``save=True`` the refreshed tokens
+    and session fields are written back in-place without touching password,
+    2FA secret, or ``extra_json``.
     """
     normalized = str(email or "").strip().lower()
     row = db.get_registered(normalized)
     if not row:
         raise CodexLoginError(f"注册结果里没有 {normalized}")
     password = str(row.get("password") or "").strip()
-    if not password:
-        raise CodexLoginError(f"{normalized} 没有密码，无法程序化重登")
 
-    mail = build_mail_provider(normalized)
+    mail = build_mail_provider(normalized, allow_missing=bool(password))
+    if not password and isinstance(mail, _NoMailboxProvider):
+        raise CodexLoginError(f"{normalized} 既没有密码，也没有可用的收件邮箱凭证，无法重登")
 
     cfg = Config()
     cfg.proxy = str(proxy or "").strip() or None
     env_overrides = {
-        # 走「已有账号」登录链，不新建账号
         "WEBUI_ALLOW_LOGIN": "1",
         "OTP_TIMEOUT": str(max(60, int(otp_timeout or 180))),
-        # ⚠️ 这里必须是 0：run_protocol_login 内部若也跑 Codex 交换，
-        #    它会立刻再发一封 OTP（实测 429 rate_limit_exceeded，随后
-        #    邮件根本不到，整条登录被拖死）。网页登录成功后，下面显式
-        #    调的 oauth_codex_rt_exchange() 会复用这套已认证的 cookie，
-        #    通常直接进 consent，不再要第二封码。
         "OAUTH_CODEX_RT_EXCHANGE": "0",
         "OAUTH_CODEX_RT_BEFORE_CALLBACK": "0",
         "OAUTH_SECONDARY_AUTHORIZE_EXCHANGE": "0",
-        # 登录已经建立 auth 会话，再带 prompt=login 会强制重登（又发一封
-        # OTP → 429）。空值让 authorize 直接复用会话进 consent。
         "OAUTH_CODEX_PROMPT": "",
     }
 
@@ -130,55 +228,180 @@ def login_and_exchange(
         env_overrides=env_overrides,
         account_callback=_account_callback,
     )
+    login_exc: Exception | None = None
     try:
         flow.run_protocol_login(mail, normalized, password)
     except Exception as exc:  # noqa: BLE001
-        # 网页 session 拿不到不代表 Codex 授权拿不到：后者有自己的
-        # authorize/login 推进，且正是我们真正需要的 refresh_token。
-        # 早期实现把两者绑死，导致「session/access token 缺失」直接把
-        # 能成功的 Codex 交换也一起放弃了。
+        login_exc = exc
         logger.warning("[codex-login] web session 登录未完成，继续尝试 Codex 授权: %s", exc)
+
     try:
         flow.oauth_codex_rt_exchange(mail_provider=mail)
     except Exception as exc:  # noqa: BLE001
-        raise CodexLoginError(f"Codex 授权失败: {exc}") from exc
+        if require_refresh_token:
+            _close_flow_session(flow)
+            raise CodexLoginError(f"Codex 授权失败: {exc}") from exc
+        logger.warning("[codex-login] Codex 授权未完成: %s", exc)
 
     result = flow.result.to_dict()
     refresh_token = str(result.get("refresh_token") or "").strip()
-    if not refresh_token:
+    access_token = str(result.get("access_token") or "").strip()
+    session_token = str(result.get("session_token") or "").strip()
+
+    if require_refresh_token and not refresh_token:
+        _close_flow_session(flow)
         raise CodexLoginError("重登成功但没有拿到 refresh_token")
+    if not (refresh_token or access_token or session_token):
+        _close_flow_session(flow)
+        detail = f": {login_exc}" if login_exc else ""
+        raise CodexLoginError(f"重登失败，未拿到任何有效 token{detail}")
 
     if save:
-        # 只更新 token 三件套，绝不覆盖已有的 session_json / extra_json（proxy、plus_check、abnormal）。
-        # 原来走 save_registered 会整行 INSERT OR REPLACE，把注册代理、套餐检查结果和 session_json 全部抹掉。
-        updated = db.update_registered_tokens(
-            normalized,
-            access_token=str(result.get("access_token") or "") or None,
-            refresh_token=refresh_token,
-            id_token=str(result.get("id_token") or "") or None,
-        )
-        new_session_token = str(result.get("session_token") or "").strip()
-        if not updated or new_session_token:
-            payload = {
-                "email": normalized,
-                "password": password,
-                "access_token": str(result.get("access_token") or row.get("access_token") or ""),
-                "session_token": new_session_token or str(row.get("session_token") or ""),
-                "refresh_token": refresh_token,
-                "id_token": str(result.get("id_token") or row.get("id_token") or ""),
-                "cookie_header": str(row.get("cookie_header") or ""),
-                "device_id": str(row.get("device_id") or ""),
-                "csrf_token": str(row.get("csrf_token") or ""),
-                "totp_secret": str(row.get("totp_secret") or ""),
-                "totp_factor_id": str(row.get("totp_factor_id") or ""),
-                "session_json": str(row.get("session_json") or ""),
-            }
-            if isinstance(row.get("extra"), dict):
-                payload.update(row["extra"])
-            db.save_registered(payload)
-        logger.info("[codex-login] %s 已写入新的 refresh_token", normalized)
+        _persist_flow_result(normalized, result, row)
+        logger.info("[codex-login] %s 已更新登录凭证", normalized)
 
     return flow, result, row
+
+
+def _try_refresh_via_session_token(
+    email: str,
+    row: dict,
+    *,
+    proxy: str = "",
+) -> Optional[dict]:
+    st = str(row.get("session_token") or "").strip()
+    if not st:
+        return None
+    session = None
+    try:
+        from regix.http.client import create_http_session
+
+        session = create_http_session(proxy=proxy or None, impersonate="chrome110")
+        session.cookies.set("__Secure-next-auth.session-token", st, domain=".chatgpt.com")
+        device_id = str(row.get("device_id") or "").strip()
+        if device_id:
+            session.cookies.set("oai-did", device_id, domain=".chatgpt.com")
+        resp = session.get(
+            "https://chatgpt.com/api/auth/session",
+            headers={
+                "Accept": "application/json",
+                "Referer": "https://chatgpt.com/",
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+                ),
+            },
+            timeout=20,
+        )
+        if int(resp.status_code) != 200:
+            return None
+        data = resp.json() if hasattr(resp, "json") else json.loads(resp.text)
+        if not isinstance(data, dict):
+            return None
+        new_at = str(data.get("accessToken") or "").strip()
+        if not new_at:
+            return None
+        new_st = str(data.get("sessionToken") or "").strip()
+        try:
+            cookie_st = session.cookies.get("__Secure-next-auth.session-token")
+            if cookie_st:
+                new_st = str(cookie_st).strip()
+        except Exception:
+            pass
+        compact_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        db.update_registered_session(
+            email,
+            access_token=new_at,
+            session_token=new_st or None,
+            session_json=compact_json,
+        )
+        return {
+            "ok": True,
+            "email": email,
+            "method": "session_refresh",
+            "has_access_token": True,
+            "has_refresh_token": bool(row.get("refresh_token")),
+            "has_session_token": True,
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[relogin] session_token 刷新失败 %s: %s", email, exc)
+        return None
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+
+def relogin_account(
+    email: str,
+    *,
+    proxy: str = "",
+    otp_timeout: int = 180,
+    force_full_login: bool = False,
+    require_refresh_token: bool = False,
+) -> dict:
+    """Re-authenticate an account, preferring fast token refresh before full protocol login."""
+    normalized = str(email or "").strip().lower()
+    row = db.get_registered(normalized)
+    if not row:
+        raise CodexLoginError(f"注册结果里没有 {normalized}")
+
+    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+    effective_proxy = str(proxy or "").strip() or str(extra.get("proxy") or "").strip()
+
+    if not force_full_login:
+        rt = str(row.get("refresh_token") or "").strip()
+        if rt:
+            try:
+                fresh = refresh_codex_token(rt, proxy=effective_proxy)
+                new_at = str(fresh.get("access_token") or "").strip()
+                if new_at:
+                    new_rt = str(fresh.get("refresh_token") or "").strip()
+                    new_id = str(fresh.get("id_token") or "").strip()
+                    db.update_registered_session(
+                        normalized,
+                        access_token=new_at,
+                        refresh_token=new_rt or None,
+                        id_token=new_id or None,
+                    )
+                    return {
+                        "ok": True,
+                        "email": normalized,
+                        "method": "codex_refresh",
+                        "has_access_token": True,
+                        "has_refresh_token": bool(new_rt or rt),
+                        "has_session_token": bool(row.get("session_token")),
+                    }
+            except Exception as exc:  # noqa: BLE001
+                logger.info("[relogin] %s RT 刷新失败，回落完整重登: %s", normalized, exc)
+
+        if not require_refresh_token:
+            sess_res = _try_refresh_via_session_token(
+                normalized, row, proxy=effective_proxy
+            )
+            if sess_res:
+                return sess_res
+
+    flow, result, _row = login_and_exchange(
+        normalized,
+        proxy=effective_proxy,
+        otp_timeout=otp_timeout,
+        save=True,
+        require_refresh_token=require_refresh_token,
+    )
+    try:
+        return {
+            "ok": True,
+            "email": normalized,
+            "method": "protocol_login",
+            "has_access_token": bool(result.get("access_token") or _row.get("access_token")),
+            "has_refresh_token": bool(result.get("refresh_token") or _row.get("refresh_token")),
+            "has_session_token": bool(result.get("session_token") or _row.get("session_token")),
+        }
+    finally:
+        _close_flow_session(flow)
 
 
 def mint_codex_refresh_token(
@@ -194,7 +417,7 @@ def mint_codex_refresh_token(
     Raises :class:`CodexLoginError` when the login or the exchange fails.
     """
     flow, result, _row = login_and_exchange(
-        email, proxy=proxy, otp_timeout=otp_timeout, save=save
+        email, proxy=proxy, otp_timeout=otp_timeout, save=save, require_refresh_token=True
     )
     try:
         return {
@@ -205,11 +428,4 @@ def mint_codex_refresh_token(
             "access_token_len": len(str(result.get("access_token") or "")),
         }
     finally:
-        # 重登链路只为拿 token，用完立刻放掉底层连接。
-        try:
-            session = getattr(flow, "session", None)
-            close = getattr(session, "close", None)
-            if callable(close):
-                close()
-        except Exception:
-            pass
+        _close_flow_session(flow)

@@ -305,12 +305,14 @@ async function generate() {
       promo_code: promoCode.value,
       promo_campaign_id: promoCampaign.value,
       auto_proxy: autoProxy.value,
+      auto_relogin: true,
     })
     result.value = data
     ElMessage.success(linkType.value === 'short' ? '站内短链已生成' : '托管长链已生成')
   } catch (e) {
     needsCodexToken.value = e.code === 'codex_token_missing'
       || e.code === 'codex_token_refresh_failed'
+      || e.code === 'checkout_unauthorized'
     ElMessage.error('生成失败: ' + getErrorMessage(e))
   } finally {
     loading.value = false
@@ -413,6 +415,7 @@ async function pay() {
         promo_code: promoCode.value,
         promo_campaign_id: promoCampaign.value,
         auto_proxy: autoProxy.value,
+        auto_relogin: true,
         checkout_id: retryCheckoutId.value.trim(),
       })
       data = res.data
@@ -424,6 +427,7 @@ async function pay() {
   } catch (e) {
     needsCodexToken.value = e.code === 'codex_token_missing'
       || e.code === 'codex_token_refresh_failed'
+      || e.code === 'checkout_unauthorized'
     ElMessage.error('卡支付失败: ' + getErrorMessage(e))
     if (cardSource.value === 'pool') loadPoolCards()
   } finally {

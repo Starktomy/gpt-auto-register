@@ -1298,6 +1298,8 @@ def generate_payment_link_for_account(
     proxy: str = "",
     link_type: str = "long",
     auto_proxy: bool = False,
+    auto_relogin: bool = False,
+    otp_timeout: int = 180,
     timeout_seconds: float = 20.0,
 ) -> PaymentLink:
     """Generate a long (hosted) or short (custom 1-seat) payment link for an account."""
@@ -1330,65 +1332,92 @@ def generate_payment_link_for_account(
                 "payment_proxy_unavailable", detail=exc.detail or exc.code
             ) from exc
 
-    token, token_source = resolve_checkout_token(row, proxy=effective_proxy)
-    if not token:
-        raise PaymentLinkError("access_token_missing")
-
     lt = str(link_type or "long").strip().lower()
+
+    def _attempt(target_row: dict) -> PaymentLink:
+        token, token_source = resolve_checkout_token(target_row, proxy=effective_proxy)
+        if not token:
+            raise PaymentLinkError("access_token_missing")
+        try:
+            if lt == "short":
+                link = generate_short_payment_link(
+                    token,
+                    cookie_header=str(target_row.get("cookie_header") or ""),
+                    device_id=str(target_row.get("device_id") or ""),
+                    proxy=effective_proxy,
+                    plan=plan,
+                    profile=profile,
+                    country=country,
+                    currency=currency,
+                    locale=locale,
+                    workspace_name=workspace_name or "MyTeam",
+                    interval=interval,
+                    seats=seats,
+                    promo_code=promo_code,
+                    promo_campaign_id=promo_campaign_id,
+                    timeout_seconds=max(timeout_seconds, 30.0),
+                )
+            else:
+                link = generate_payment_link(
+                    token,
+                    cookie_header=str(target_row.get("cookie_header") or ""),
+                    device_id=str(target_row.get("device_id") or ""),
+                    proxy=effective_proxy,
+                    plan=plan,
+                    profile=profile,
+                    country=country,
+                    currency=currency,
+                    locale=locale,
+                    workspace_name=workspace_name,
+                    interval=interval,
+                    seats=seats,
+                    promo_code=promo_code,
+                    promo_campaign_id=promo_campaign_id,
+                    timeout_seconds=timeout_seconds,
+                )
+        except PaymentLinkError as exc:
+            # 把「token 用错了」从「账号被风控」里拆出来，否则用户看到的是
+            # "unusual activity"，会以为是号废了。
+            if exc.code == "checkout_risk_blocked" and token_source == "session":
+                raise PaymentLinkError(
+                    "codex_token_missing",
+                    http_status=exc.http_status,
+                    detail=exc.detail,
+                ) from exc
+            if exc.code == "checkout_risk_blocked" and token_source == "codex_refresh_failed":
+                raise PaymentLinkError(
+                    "codex_token_refresh_failed",
+                    http_status=exc.http_status,
+                    detail=exc.detail,
+                ) from exc
+            raise
+        warnings = getattr(link, "warnings", None)
+        if isinstance(warnings, list):
+            warnings.append(f"token_source:{token_source}")
+        return link
+
     try:
-        if lt == "short":
-            link = generate_short_payment_link(
-                token,
-                cookie_header=str(row.get("cookie_header") or ""),
-                device_id=str(row.get("device_id") or ""),
-                proxy=effective_proxy,
-                plan=plan,
-                profile=profile,
-                country=country,
-                currency=currency,
-                locale=locale,
-                workspace_name=workspace_name or "MyTeam",
-                interval=interval,
-                seats=seats,
-                promo_code=promo_code,
-                promo_campaign_id=promo_campaign_id,
-                timeout_seconds=max(timeout_seconds, 30.0),
-            )
-        else:
-            link = generate_payment_link(
-                token,
-                cookie_header=str(row.get("cookie_header") or ""),
-                device_id=str(row.get("device_id") or ""),
-                proxy=effective_proxy,
-                plan=plan,
-                profile=profile,
-                country=country,
-                currency=currency,
-                locale=locale,
-                workspace_name=workspace_name,
-                interval=interval,
-                seats=seats,
-                promo_code=promo_code,
-                promo_campaign_id=promo_campaign_id,
-                timeout_seconds=timeout_seconds,
-            )
+        return _attempt(row)
     except PaymentLinkError as exc:
-        # 把「token 用错了」从「账号被风控」里拆出来，否则用户看到的是
-        # "unusual activity"，会以为是号废了。
-        if exc.code == "checkout_risk_blocked" and token_source == "session":
-            raise PaymentLinkError(
-                "codex_token_missing",
-                http_status=exc.http_status,
-                detail=exc.detail,
-            ) from exc
-        if exc.code == "checkout_risk_blocked" and token_source == "codex_refresh_failed":
-            raise PaymentLinkError(
-                "codex_token_refresh_failed",
-                http_status=exc.http_status,
-                detail=exc.detail,
-            ) from exc
-        raise
-    warnings = getattr(link, "warnings", None)
-    if isinstance(warnings, list):
-        warnings.append(f"token_source:{token_source}")
-    return link
+        if not auto_relogin or exc.code not in {
+            "checkout_unauthorized",
+            "codex_token_refresh_failed",
+            "access_token_missing",
+        }:
+            raise
+        from regix.services.codex_login import CodexLoginError, relogin_account
+
+        logger.info("[payment] %s 遇到 %s，尝试自动重登后重试", normalized, exc.code)
+        try:
+            relogin_account(
+                normalized,
+                proxy=effective_proxy,
+                otp_timeout=otp_timeout,
+                force_full_login=True,
+                require_refresh_token=True,
+            )
+        except CodexLoginError as rel_exc:
+            logger.warning("[payment] %s 自动重登失败: %s", normalized, rel_exc)
+            raise exc from rel_exc
+        refreshed_row = db.get_registered(normalized) or row
+        return _attempt(refreshed_row)

@@ -6,7 +6,8 @@ import {
   listRegistered, getRegistered, deleteRegistered,
   bulkDeleteRegistered, bulkDeleteAccounts, checkPlus,
   listExportFormats, exportRegistered, markAbnormal,
-  bindTotp, exportToPanel,
+  bindTotp, rotateTotp, disableTotp, getTotpCode,
+  reloginRegistered, exportToPanel,
 } from '@/api/register'
 import { copyText, fmtTime, getErrorMessage } from '@/api/request'
 import { useFormStore, proxyText } from '@/stores/form'
@@ -18,6 +19,7 @@ const PaymentLinkDialog = defineAsyncComponent(() => import('@/components/Paymen
 const EditCredDialog = defineAsyncComponent(() => import('@/components/registered/EditCredDialog.vue'))
 const ImportRegisteredDialog = defineAsyncComponent(() => import('@/components/registered/ImportRegisteredDialog.vue'))
 const EditProxyDialog = defineAsyncComponent(() => import('@/components/registered/EditProxyDialog.vue'))
+const ChangePasswordDialog = defineAsyncComponent(() => import('@/components/registered/ChangePasswordDialog.vue'))
 
 const formStore = useFormStore()
 const { form } = storeToRefs(formStore)
@@ -37,8 +39,13 @@ const selected = ref([])
 const loading = ref(false)
 const active = ref(false)
 const checking = ref(false)
+const autoReloginOn401 = ref(true)
 const checkResult = ref('')
+const relogging = ref(false)
+const reloggingEmail = ref('')
 const binding2fa = ref('')
+const rotating2fa = ref('')
+const disabling2fa = ref('')
 const pushingPanel = ref('')
 let _controller = null
 
@@ -95,11 +102,12 @@ async function doCheck(mode) {
   checking.value = true
   checkResult.value = `检查中... (${emails.length} 个)`
   try {
-    const { results, note } = await checkPlus(emails, proxyText(form.value))
-    let plus = 0, free = 0, banned = 0, failed = 0, badToken = 0
+    const { results, note } = await checkPlus(emails, proxyText(form.value), autoReloginOn401.value)
+    let plus = 0, free = 0, banned = 0, failed = 0, badToken = 0, relogged = 0
     for (const [email, info] of Object.entries(results || {})) {
       const row = rows.value.find((r) => r.email === email)
       if (row) row.plus_check = info
+      if (info.relogged_in) relogged++
       if (info.status === 'plus_eligible' || info.status === 'plus_active') plus++
       else if (info.status === 'banned') banned++
       else if (info.status === 'free') free++
@@ -107,16 +115,62 @@ async function doCheck(mode) {
       else if (info.status === 'error') failed++
     }
     const parts = [`完成: ${plus} 可用Plus, ${free} Free, ${banned} 封号`]
+    if (relogged) parts.push(`${relogged} 个401已自动重登`)
     if (badToken) parts.push(`${badToken} 个凭证失效（AT 被吊销，多半已封）`)
     if (failed) parts.push(`${failed} 个没检测成`)
     if (note) parts.push(note)
     checkResult.value = parts.join(' · ')
+    if (relogged) await load(false)
   } catch (e) {
     checkResult.value = ''
     ElMessage.error('检查失败: ' + getErrorMessage(e))
   } finally {
     checking.value = false
   }
+}
+
+async function doRelogin(emails, forceFull = false) {
+  if (!emails.length) return
+  relogging.value = true
+  if (emails.length === 1) reloggingEmail.value = emails[0]
+  try {
+    const { results } = await reloginRegistered({
+      emails,
+      proxy: proxyText(form.value),
+      force_full_login: forceFull,
+      recheck_plus: true,
+    })
+    let okCount = 0
+    const errs = []
+    for (const [email, res] of Object.entries(results || {})) {
+      if (res?.ok) okCount++
+      else errs.push(`${email}: ${res?.error || '失败'}`)
+    }
+    if (okCount === emails.length) {
+      ElMessage.success(`重登成功 ${okCount} 个账号`)
+    } else if (okCount > 0) {
+      ElMessage.warning(`重登成功 ${okCount}/${emails.length}：${errs[0] || ''}`)
+    } else {
+      ElMessage.error(`重登失败：${errs[0] || '未知错误'}`)
+    }
+    await load(false)
+  } catch (e) {
+    ElMessage.error('重登失败: ' + getErrorMessage(e))
+  } finally {
+    relogging.value = false
+    reloggingEmail.value = ''
+  }
+}
+
+function reloginSelectedOr401() {
+  const emails = selected.value.length
+    ? selected.value.map((r) => r.email)
+    : rows.value.filter((r) => plusOf(r)?.status === 'token_invalid').map((r) => r.email)
+  if (!emails.length) {
+    ElMessage.info('请先勾选账号，或先检测出凭证失效(401)的账号')
+    return
+  }
+  doRelogin(emails, false)
 }
 
 async function confirm(msg) {
@@ -358,6 +412,44 @@ async function bind2fa(row) {
   }
 }
 
+async function rotate2fa(row) {
+  if (!(await confirm(`更换 ${row.email} 的 TOTP 2FA？\n（会先卸载旧 2FA 再绑定新 secret，约 1~2 分钟）`))) return
+  rotating2fa.value = row.email
+  try {
+    const r = await rotateTotp({ email: row.email })
+    ElMessage.success(`已更换 2FA${r.factor_id ? '：' + r.factor_id : ''}`)
+    await load(false)
+  } catch (e) {
+    ElMessage.error('更换 2FA 失败: ' + getErrorMessage(e))
+  } finally {
+    rotating2fa.value = ''
+  }
+}
+
+async function disable2fa(row) {
+  if (!(await confirm(`关闭 ${row.email} 的 TOTP 2FA？\n（会重登后在 OpenAI 侧关闭并清理本地 secret）`))) return
+  disabling2fa.value = row.email
+  try {
+    await disableTotp({ email: row.email })
+    ElMessage.success('已关闭 2FA')
+    await load(false)
+  } catch (e) {
+    ElMessage.error('关闭 2FA 失败: ' + getErrorMessage(e))
+  } finally {
+    disabling2fa.value = ''
+  }
+}
+
+async function copyTotpCode(row) {
+  try {
+    const res = await getTotpCode(row.email)
+    await copyText(res.code)
+    ElMessage.success(`验证码 ${res.code} 已复制（剩余 ${res.remaining}s）`)
+  } catch (e) {
+    ElMessage.error('获取验证码失败: ' + getErrorMessage(e))
+  }
+}
+
 // ──────────── 子弹窗状态 ────────────
 const editVisible = ref(false)
 const editRow = ref(null)
@@ -366,10 +458,25 @@ const proxyRow = ref(null)
 const importVisible = ref(false)
 const payVisible = ref(false)
 const payEmail = ref('')
+const changePwVisible = ref(false)
+const changePwEmails = ref([])
 
 function openEdit(row) { editRow.value = row; editVisible.value = true }
 function openProxyDialog(row) { proxyRow.value = row; proxyVisible.value = true }
 function openImport() { importVisible.value = true }
+function openChangePassword(row = null) {
+  if (row?.email) {
+    changePwEmails.value = [row.email]
+    changePwVisible.value = true
+    return
+  }
+  if (!selected.value.length) {
+    ElMessage.info('请先在表格里勾选账号')
+    return
+  }
+  changePwEmails.value = selected.value.map((r) => r.email)
+  changePwVisible.value = true
+}
 
 function openPaymentLink(row = null) {
   if (row?.email) {
@@ -445,6 +552,13 @@ onDeactivated(() => {
         <el-button :loading="checking" :disabled="!selected.length" @click="doCheck('selected')">
           检测选中 ({{ selected.length }})
         </el-button>
+        <el-checkbox v-model="autoReloginOn401" style="margin: 0 4px">401自动重登</el-checkbox>
+        <el-button :loading="relogging" @click="reloginSelectedOr401()">
+          {{ selected.length ? `重登选中 (${selected.length})` : '重登401' }}
+        </el-button>
+        <el-button :disabled="!selected.length" @click="openChangePassword()">
+          一键换密 ({{ selected.length }})
+        </el-button>
         <el-button @click="openImport"><el-icon><Upload /></el-icon>导入账号</el-button>
         <el-button type="primary" plain @click="openPaymentLink()">
           <el-icon><Link /></el-icon>生成支付链接
@@ -499,14 +613,17 @@ onDeactivated(() => {
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="2FA" min-width="255">
+        <el-table-column label="2FA" min-width="290">
           <template #default="{ row }">
-            <el-button
-              v-if="row.totp_secret" size="small" text type="warning"
-              class="cell-copy mono" @click="copyText(row.totp_secret)"
-            >
-              {{ row.totp_secret }}<el-icon class="ico"><CopyDocument /></el-icon>
-            </el-button>
+            <div v-if="row.totp_secret" style="display: flex; align-items: center; gap: 4px">
+              <el-button
+                size="small" text type="warning"
+                class="cell-copy mono" @click="copyText(row.totp_secret)"
+              >
+                {{ row.totp_secret }}<el-icon class="ico"><CopyDocument /></el-icon>
+              </el-button>
+              <el-button size="small" text type="primary" @click="copyTotpCode(row)">验证码</el-button>
+            </div>
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>
@@ -574,10 +691,22 @@ onDeactivated(() => {
               </el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item v-if="!row.totp_secret" :disabled="binding2fa === row.email" @click="bind2fa(row)">
+                  <el-dropdown-item :disabled="reloggingEmail === row.email" @click="doRelogin([row.email], true)">
+                    重新登录（刷新凭证）
+                  </el-dropdown-item>
+                  <el-dropdown-item @click="openChangePassword(row)">
+                    一键换密码
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="!row.totp_secret" divided :disabled="binding2fa === row.email" @click="bind2fa(row)">
                     绑定 2FA
                   </el-dropdown-item>
-                  <el-dropdown-item :disabled="pushingPanel === row.email" @click="pushToPanel(row)">
+                  <el-dropdown-item v-if="row.totp_secret" divided :disabled="rotating2fa === row.email" @click="rotate2fa(row)">
+                    更换 2FA
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="row.totp_secret" :disabled="disabling2fa === row.email" @click="disable2fa(row)">
+                    关闭 2FA
+                  </el-dropdown-item>
+                  <el-dropdown-item divided :disabled="pushingPanel === row.email" @click="pushToPanel(row)">
                     推送到 CPA / SUB2API
                   </el-dropdown-item>
                   <el-dropdown-item @click="toggleAbnormal(row)">
@@ -662,6 +791,7 @@ onDeactivated(() => {
       <EditCredDialog v-model="editVisible" :row="editRow" @saved="load(false)" />
       <ImportRegisteredDialog v-model="importVisible" @imported="load(true)" />
       <EditProxyDialog v-model="proxyVisible" :row="proxyRow" :proxy-list="proxyList" @saved="load(false)" />
+      <ChangePasswordDialog v-model="changePwVisible" :emails="changePwEmails" :proxy="proxyText(form)" @done="load(false)" />
       <PaymentLinkDialog v-model="payVisible" :email="payEmail" />
     </el-card>
   </div>

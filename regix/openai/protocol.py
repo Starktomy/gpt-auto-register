@@ -190,7 +190,12 @@ class ProtocolMixin:
         logger.debug(f"CSRF Token: {csrf[:20]}...")
         return csrf
 
-    def get_auth_url(self, csrf_token: str, email: str = "") -> str:
+    def get_auth_url(
+        self,
+        csrf_token: str,
+        email: str = "",
+        extra_params: Optional[dict[str, str]] = None,
+    ) -> str:
         logger.info("[2/10] 获取 OpenAI 授权地址...")
         headers = self._common_headers("https://chatgpt.com/auth/login")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
@@ -205,6 +210,10 @@ class ProtocolMixin:
         }
         if email:
             query_params["login_hint"] = email
+        if extra_params:
+            for k, v in extra_params.items():
+                if v is not None:
+                    query_params[str(k)] = str(v)
         signin_url = f"https://chatgpt.com/api/auth/signin/openai?{urlencode(query_params)}"
         resp = self.session.post(
             signin_url,
@@ -346,18 +355,23 @@ class ProtocolMixin:
             "timezone": fp.get("timezone", ""),  # IP 联动时区
         }
 
-    def get_sentinel_token(self, device_id: str) -> str:
-        logger.info("[4/10] 获取 Sentinel Token (PoW)...")
+    def get_sentinel_token_for_flow(self, device_id: str, flow: str) -> tuple[str, str]:
         from regix.openai.sentinel import get_sentinel_token
+
         result = get_sentinel_token(
             self.session,
-            device_id=device_id,
-            flow="authorize_continue",
+            device_id=device_id or self.result.device_id,
+            flow=flow,
             **self._sentinel_fp_kwargs(),
         )
         token, so_token = result
         self._last_sentinel_token = token or ""
         self._last_sentinel_so_token = so_token or ""
+        return token or "", so_token or ""
+
+    def get_sentinel_token(self, device_id: str) -> str:
+        logger.info("[4/10] 获取 Sentinel Token (PoW)...")
+        token, _so_token = self.get_sentinel_token_for_flow(device_id, "authorize_continue")
         logger.debug("Sentinel Token 获取成功")
         return token
 
@@ -783,6 +797,72 @@ class ProtocolMixin:
             logger.warning(f"verify_otp FULL body ({resp.status_code}): {body[:2000]}")
             raise RuntimeError(f"OTP 验证失败: {resp.status_code} - {body[:260]}")
         logger.info("OTP 验证成功")
+        try:
+            return resp.json()
+        except Exception:
+            return {}
+
+    def password_reset_send_otp(self) -> dict:
+        """进入忘记密码页并请求发送重置密码邮件 OTP。"""
+        try:
+            self.session.get(
+                "https://auth.openai.com/reset-password",
+                headers=self._common_headers("https://auth.openai.com/log-in/password"),
+                timeout=30,
+            )
+        except Exception:
+            pass
+        headers = self._common_headers("https://auth.openai.com/reset-password")
+        headers["Content-Type"] = "application/json"
+        resp = self.session.post(
+            "https://auth.openai.com/api/accounts/password/send-otp",
+            headers=headers,
+            json={},
+            timeout=30,
+        )
+        self._trace_http("password_reset_send_otp", resp)
+        if resp.status_code != 200:
+            body = (resp.text or "")[:300]
+            raise RuntimeError(f"发送重置密码验证码失败: {resp.status_code} - {body}")
+        try:
+            return resp.json()
+        except Exception:
+            return {}
+
+    def submit_new_password(
+        self,
+        new_password: str,
+        *,
+        add_mode: bool = False,
+        device_id: str = "",
+    ) -> dict:
+        """提交新密码到 /api/accounts/password/reset 或 /password/add。"""
+        did = device_id or self.result.device_id
+        sentinel_token, so_token = self.get_sentinel_token_for_flow(did, "password_reset")
+        path = "/api/accounts/password/add" if add_mode else "/api/accounts/password/reset"
+        headers = self._common_headers("https://auth.openai.com/reset-password/new-password")
+        headers["Content-Type"] = "application/json"
+        if sentinel_token:
+            headers["openai-sentinel-token"] = sentinel_token
+        if so_token:
+            headers["openai-sentinel-so-token"] = so_token
+        resp = self.session.post(
+            f"https://auth.openai.com{path}",
+            headers=headers,
+            json={"password": new_password},
+            timeout=30,
+        )
+        self._trace_http("submit_new_password", resp)
+        if resp.status_code != 200:
+            body = (resp.text or "")[:360]
+            lowered = body.lower()
+            if "reused" in lowered:
+                raise RuntimeError("新密码不能与最近使用过的密码相同 (reusedPassword)")
+            if "too_weak" in lowered or "weak" in lowered:
+                raise RuntimeError("新密码强度不足 (passwordTooWeak)")
+            if "userinfo" in lowered or "contains" in lowered:
+                raise RuntimeError("新密码不能包含邮箱或个人信息 (containsUserInfo)")
+            raise RuntimeError(f"修改密码失败: {resp.status_code} - {body}")
         try:
             return resp.json()
         except Exception:

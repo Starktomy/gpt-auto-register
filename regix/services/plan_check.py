@@ -429,6 +429,8 @@ def check_registered_plan(
     cred: dict | None = None,
     proxy_url: str = "",
     device_id: str = "",
+    auto_relogin: bool = False,
+    otp_timeout: int = 180,
 ) -> dict:
     """Check one registered account and persist a secret-free result."""
     from regix.storage import facade as db
@@ -437,29 +439,74 @@ def check_registered_plan(
     row = cred if isinstance(cred, dict) else db.get_registered(email)
     if not row:
         return {"status": "not_found", "label": "未找到"}
-    token = str(row.get("access_token") or "").strip()
-    if not token:
-        return {"status": "no_at", "label": "无AT"}
-    device = str(device_id or row.get("device_id") or "").strip()
-    try:
-        result = check_account_plan(
-            token,
-            proxy_url=proxy_url,
-            device_id=device,
-        )
-        info = result_to_check_dict(result)
-    except PlanCheckError as exc:
-        info = error_to_check_dict(exc)
-        logger.info(
-            "[plan_check] %s failed code=%s http=%s attempts=%s",
-            email,
-            exc.code,
-            exc.http_status,
-            exc.attempt_count,
-        )
-    except Exception:
-        info = error_to_check_dict(
-            PlanCheckError("plan_request_failed", retryable=True)
-        )
+
+    def _run_once(target_row: dict) -> tuple[dict, str]:
+        token = str(target_row.get("access_token") or "").strip()
+        if not token:
+            return {"status": "no_at", "label": "无AT"}, "access_token_missing"
+        device = str(device_id or target_row.get("device_id") or "").strip()
+        try:
+            result = check_account_plan(
+                token,
+                proxy_url=proxy_url,
+                device_id=device,
+            )
+            return result_to_check_dict(result), ""
+        except PlanCheckError as exc:
+            logger.info(
+                "[plan_check] %s failed code=%s http=%s attempts=%s",
+                email,
+                exc.code,
+                exc.http_status,
+                exc.attempt_count,
+            )
+            return error_to_check_dict(exc), exc.code
+        except Exception:
+            return error_to_check_dict(
+                PlanCheckError("plan_request_failed", retryable=True)
+            ), "plan_request_failed"
+
+    info, err_code = _run_once(row)
+
+    _RELOGIN_CODES = {
+        "access_token_unauthorized",
+        "access_token_expired",
+        "access_token_missing",
+    }
+    if auto_relogin and err_code in _RELOGIN_CODES:
+        from regix.services.codex_login import CodexLoginError, relogin_account
+
+        last_relogin_error = ""
+        relogin_method = ""
+        for force_full in (False, True):
+            try:
+                rel = relogin_account(
+                    email,
+                    proxy=proxy_url,
+                    otp_timeout=otp_timeout,
+                    force_full_login=force_full,
+                    require_refresh_token=False,
+                )
+                relogin_method = str(rel.get("method") or "")
+            except (CodexLoginError, Exception) as exc:  # noqa: BLE001
+                last_relogin_error = str(exc)
+                if not force_full:
+                    continue
+                break
+
+            refreshed_row = db.get_registered(email) or row
+            info, err_code = _run_once(refreshed_row)
+            if not err_code:
+                info["relogged_in"] = True
+                info["relogin_method"] = relogin_method
+                break
+            if err_code not in _RELOGIN_CODES:
+                break
+        else:
+            pass
+
+        if err_code in _RELOGIN_CODES and last_relogin_error:
+            info["relogin_error"] = last_relogin_error
+
     db.update_plus_check(email, info)
     return info

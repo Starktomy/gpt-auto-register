@@ -300,11 +300,121 @@ def update_registered_tokens(
         return True
 
 
+def update_registered_session(
+    email: str,
+    *,
+    access_token: Optional[str] = None,
+    refresh_token: Optional[str] = None,
+    id_token: Optional[str] = None,
+    session_token: Optional[str] = None,
+    cookie_header: Optional[str] = None,
+    device_id: Optional[str] = None,
+    csrf_token: Optional[str] = None,
+    session_json: Optional[str] = None,
+) -> bool:
+    """In-place update of session/token columns without touching password, 2FA, or extra_json."""
+    email = (email or "").strip().lower()
+    if not email:
+        return False
+    sets: list[str] = []
+    values: list[Optional[str]] = []
+    for column, value in (
+        ("access_token", access_token),
+        ("refresh_token", refresh_token),
+        ("id_token", id_token),
+        ("session_token", session_token),
+        ("cookie_header", cookie_header),
+        ("device_id", device_id),
+        ("csrf_token", csrf_token),
+    ):
+        if value is not None:
+            sets.append(f"{column}=?")
+            values.append(str(value))
+    if session_json is not None:
+        sets.append("session_json=?")
+        cleaned = str(session_json).strip()
+        values.append(cleaned or None)
+    if not sets:
+        return False
+    with _lock, _db() as con:
+        row = con.execute("SELECT email FROM registered WHERE email=?", (email,)).fetchone()
+        if not row:
+            return False
+        values.append(email)
+        con.execute(f"UPDATE registered SET {', '.join(sets)} WHERE email=?", values)
+        con.commit()
+        return True
+
+
+def clear_registered_totp(email: str) -> bool:
+    """Clear stored TOTP secret and factor_id (used when disabling 2FA or rolling back)."""
+    email = (email or "").strip().lower()
+    if not email:
+        return False
+    with _lock, _db() as con:
+        cur = con.execute(
+            "UPDATE registered SET totp_secret='', totp_factor_id='' WHERE email=?",
+            (email,),
+        )
+        con.commit()
+        return cur.rowcount > 0
+
+
 _IMPORT_COLUMNS = (
     "password", "totp_secret", "totp_factor_id",
     "access_token", "refresh_token", "session_token", "id_token",
     "device_id", "csrf_token", "cookie_header", "session_json",
 )
+
+
+def _link_imported_mailbox(con, row: dict, email: str, now: float) -> bool:
+    """Upsert mailbox pickup credentials into outlook_accounts (status='done') if provided."""
+    relay_url = str(row.get("relay_url") or "").strip()
+    mail_refresh = str(row.get("mail_refresh_token") or "").strip()
+    mail_client_id = str(row.get("mail_client_id") or "").strip()
+    mail_imap_host = str(row.get("mail_imap_host") or "").strip()
+    mail_password = str(row.get("mail_password") or "").strip()
+    explicit_kind = str(row.get("mail_kind") or "").strip().lower()
+
+    kind = ""
+    password = ""
+    client_id = ""
+    refresh_token = ""
+    relay = ""
+
+    if relay_url.lower().startswith(("http://", "https://")) and explicit_kind in ("", "icloud_relay"):
+        kind = "icloud_relay"
+        relay = relay_url
+    elif mail_refresh and mail_client_id:
+        kind = explicit_kind or "outlook"
+        password = mail_password
+        client_id = mail_client_id
+        refresh_token = mail_refresh
+        relay = relay_url
+    elif mail_imap_host and mail_password:
+        kind = explicit_kind or "imap"
+        password = mail_password
+        relay = mail_imap_host
+    else:
+        return False
+
+    existing = con.execute(
+        "SELECT email FROM outlook_accounts WHERE email=?", (email,)
+    ).fetchone()
+    if existing:
+        con.execute(
+            "UPDATE outlook_accounts SET password=?, client_id=?, refresh_token=?, "
+            "relay_url=?, kind=?, status='done', imported_at=? WHERE email=?",
+            (password, client_id, refresh_token, relay, kind, now, email),
+        )
+    else:
+        con.execute(
+            "INSERT INTO outlook_accounts(email, password, client_id, refresh_token, "
+            "relay_url, kind, status, imported_at, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'done', ?, ?)",
+            (email, password, client_id, refresh_token, relay, kind, now, now),
+        )
+    return True
 
 
 def import_registered_accounts(rows: list[dict]) -> dict:
@@ -315,7 +425,7 @@ def import_registered_accounts(rows: list[dict]) -> dict:
     session keeps all of them. Anything outside the credential columns
     (``extra.proxy``, ``plus_check``) is preserved as well.
     """
-    inserted = updated = 0
+    inserted = updated = mail_linked = 0
     now = time.time()
     with _lock, _db() as con:
         for row in rows or []:
@@ -336,6 +446,10 @@ def import_registered_accounts(rows: list[dict]) -> dict:
                 else:
                     merged[column] = ""
             extra = dict(existing.get("extra") or {}) if existing else {}
+            proxy = str(row.get("proxy") or "").strip()
+            if proxy:
+                extra["proxy"] = proxy
+                extra.pop("proxy_released", None)
             if existing:
                 updated += 1
             else:
@@ -363,8 +477,10 @@ def import_registered_accounts(rows: list[dict]) -> dict:
                     now,
                 ),
             )
+            if _link_imported_mailbox(con, row, email, now):
+                mail_linked += 1
         con.commit()
-    return {"inserted": inserted, "updated": updated}
+    return {"inserted": inserted, "updated": updated, "mail_linked": mail_linked}
 
 
 def update_registered_proxy(email: str, proxy: str) -> bool:

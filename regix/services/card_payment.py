@@ -1293,6 +1293,8 @@ def pay_with_card_for_account(
     promo_campaign_id: str = "",
     proxy: str = "",
     auto_proxy: bool = True,
+    auto_relogin: bool = False,
+    otp_timeout: int = 180,
     poll: bool = True,
     poll_timeout: float = POLL_TIMEOUT_DEFAULT,
     poll_interval: float = POLL_INTERVAL_DEFAULT,
@@ -1344,48 +1346,76 @@ def pay_with_card_for_account(
             proxy_meta.get("exit_ip"), proxy_meta.get("exit_country"),
         )
 
-    token, token_source = resolve_checkout_token(row, proxy=effective_proxy)
-    if not token:
-        raise CardPaymentError("access_token_missing")
-
     billing_email = str(billing.get("email") or "").strip() or normalized
+
+    def _attempt(target_row: dict) -> dict[str, Any]:
+        token, token_source = resolve_checkout_token(target_row, proxy=effective_proxy)
+        if not token:
+            raise CardPaymentError("access_token_missing")
+
+        try:
+            return pay_with_card(
+                token,
+                card=card,
+                # 卡账单地址的 country 可自定（跟发卡行/AVS 对应，允许与支付区域
+                # 不同）；没给时才缺省跟随支付国家。
+                billing={
+                    **billing, "email": billing_email,
+                    "country": str(billing.get("country") or "").strip().upper()
+                               or effective_country,
+                },
+                cookie_header=str(target_row.get("cookie_header") or ""),
+                device_id=str(target_row.get("device_id") or ""),
+                proxy=effective_proxy,
+                plan=plan,
+                country=effective_country,
+                currency=currency or "USD",
+                workspace_name=workspace_name,
+                interval=interval,
+                seats=seats,
+                promo_code=promo_code,
+                promo_campaign_id=promo_campaign_id,
+                poll=poll,
+                poll_timeout=poll_timeout,
+                poll_interval=poll_interval,
+                timeout_seconds=timeout_seconds,
+                checkout_id=checkout_id,
+                processor_entity=processor_entity,
+            )
+        except CardPaymentError as exc:
+            # 与 generate_payment_link_for_account 同口径：把 token 口径问题从
+            # 风控拦截里拆出来，前端才能提示「重登换 Codex token」。
+            if exc.code == "checkout_risk_blocked" and token_source == "session":
+                raise CardPaymentError("codex_token_missing") from exc
+            if exc.code == "checkout_risk_blocked" and token_source == "codex_refresh_failed":
+                raise CardPaymentError("codex_token_refresh_failed") from exc
+            raise
+
     try:
-        result = pay_with_card(
-            token,
-            card=card,
-            # 卡账单地址的 country 可自定（跟发卡行/AVS 对应，允许与支付区域
-            # 不同）；没给时才缺省跟随支付国家。
-            billing={
-                **billing, "email": billing_email,
-                "country": str(billing.get("country") or "").strip().upper()
-                           or effective_country,
-            },
-            cookie_header=str(row.get("cookie_header") or ""),
-            device_id=str(row.get("device_id") or ""),
-            proxy=effective_proxy,
-            plan=plan,
-            country=effective_country,
-            currency=currency or "USD",
-            workspace_name=workspace_name,
-            interval=interval,
-            seats=seats,
-            promo_code=promo_code,
-            promo_campaign_id=promo_campaign_id,
-            poll=poll,
-            poll_timeout=poll_timeout,
-            poll_interval=poll_interval,
-            timeout_seconds=timeout_seconds,
-            checkout_id=checkout_id,
-            processor_entity=processor_entity,
-        )
+        result = _attempt(row)
     except CardPaymentError as exc:
-        # 与 generate_payment_link_for_account 同口径：把 token 口径问题从
-        # 风控拦截里拆出来，前端才能提示「重登换 Codex token」。
-        if exc.code == "checkout_risk_blocked" and token_source == "session":
-            raise CardPaymentError("codex_token_missing") from exc
-        if exc.code == "checkout_risk_blocked" and token_source == "codex_refresh_failed":
-            raise CardPaymentError("codex_token_refresh_failed") from exc
-        raise
+        if not auto_relogin or exc.code not in {
+            "checkout_unauthorized",
+            "codex_token_refresh_failed",
+            "access_token_missing",
+        }:
+            raise
+        from regix.services.codex_login import CodexLoginError, relogin_account
+
+        logger.info("[card-pay] %s 遇到 %s，尝试自动重登后重试", normalized, exc.code)
+        try:
+            relogin_account(
+                normalized,
+                proxy=effective_proxy,
+                otp_timeout=otp_timeout,
+                force_full_login=True,
+                require_refresh_token=True,
+            )
+        except CodexLoginError as rel_exc:
+            logger.warning("[card-pay] %s 自动重登失败: %s", normalized, rel_exc)
+            raise exc from rel_exc
+        refreshed_row = db.get_registered(normalized) or row
+        result = _attempt(refreshed_row)
 
     # 出口信息回传前端（掩码 URL + 出口 IP；完整 URL 与密码绝不出后端）。
     if proxy_meta:

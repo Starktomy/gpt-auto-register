@@ -399,6 +399,133 @@ def _server_mfa_enabled(row: dict, proxy: str = "") -> bool:
                 pass
 
 
+def _mfa_headers(flow, at: str, path: str) -> dict:
+    from regix.services.plan_check import token_claims
+
+    headers = flow._common_headers(f"https://chatgpt.com{path}")
+    headers["Authorization"] = f"Bearer {at}"
+    headers["Content-Type"] = "application/json"
+    account_id = token_claims(at).account_id
+    if account_id:
+        headers["ChatGPT-Account-ID"] = account_id
+    return headers
+
+
+def _extract_totp_factor_ids(mfa_info: dict, fallback_id: str = "") -> list[str]:
+    """Extract all TOTP factor ids from /backend-api/accounts/mfa_info."""
+    factors = (mfa_info or {}).get("factors") or {}
+    totp = factors.get("totp") if isinstance(factors, dict) else None
+    ids: list[str] = []
+    if isinstance(totp, list):
+        for item in totp:
+            if isinstance(item, dict) and item.get("id"):
+                fid = str(item["id"]).strip()
+                if fid and fid not in ids:
+                    ids.append(fid)
+    elif isinstance(totp, dict) and totp.get("id"):
+        fid = str(totp["id"]).strip()
+        if fid:
+            ids.append(fid)
+    if not ids and fallback_id:
+        ids.append(fallback_id.strip())
+    return ids
+
+
+def _close_flow(flow) -> None:
+    """释放重登链路占住的 HTTP 会话（curl_cffi 连接池不关会一直挂着）。"""
+    try:
+        session = getattr(flow, "session", None)
+        if session is not None:
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
+    except Exception:
+        pass
+
+
+def _enroll_and_activate_with_early_save(
+    flow,
+    at: str,
+    normalized: str,
+    *,
+    rotated: bool = False,
+) -> dict:
+    from regix.storage import facade as db
+
+    base = "https://chatgpt.com/backend-api/accounts"
+    logger.info("[2fa] %s enroll TOTP（secret 只出现一次）...", normalized)
+    enroll = flow.session.post(
+        f"{base}/mfa/enroll",
+        headers=_mfa_headers(flow, at, "/backend-api/accounts/mfa/enroll"),
+        json={"factor_type": "totp"},
+        timeout=30,
+    )
+    if enroll.status_code != 200:
+        logger.warning("[2fa] enroll %s: %s", enroll.status_code, (enroll.text or "")[:200])
+        return {"ok": False, "reason": "enroll_failed", "email": normalized}
+    payload = enroll.json() or {}
+    secret = str(payload.get("secret") or "").strip()
+    session_id = str(payload.get("session_id") or "").strip()
+    factor_id = str((payload.get("factor") or {}).get("id") or "").strip()
+    if not secret or not session_id:
+        logger.warning("[2fa] enroll 响应缺 secret/session_id: %s", json.dumps(payload)[:200])
+        return {"ok": False, "reason": "enroll_failed", "email": normalized}
+
+    # ★先生效后落库的顺序不能反：激活成功后 secret 就再也取不回来了。
+    db.save_totp_early(normalized, secret, factor_id)
+    logger.info("[2fa] %s secret 已先落库，开始激活", normalized)
+
+    code = totp_now(secret)
+    activate = flow.session.post(
+        f"{base}/mfa/user/activate_enrollment",
+        headers=_mfa_headers(flow, at, "/backend-api/accounts/mfa/user/activate_enrollment"),
+        json={"code": code, "factor_type": "totp", "session_id": session_id},
+        timeout=30,
+    )
+    if activate.status_code != 200:
+        logger.warning(
+            "[2fa] activate %s: %s", activate.status_code, (activate.text or "")[:200]
+        )
+        return {
+            "ok": False,
+            "reason": "activate_failed",
+            "email": normalized,
+            "totp_secret": secret,
+            "factor_id": factor_id,
+        }
+
+    for delay in MFA_INFO_RETRY_DELAYS:
+        if delay:
+            time.sleep(delay)
+        verify = flow.session.get(
+            f"{base}/mfa_info",
+            headers=_mfa_headers(flow, at, "/backend-api/accounts/mfa_info"),
+            timeout=30,
+        )
+        if verify.status_code == 200 and (verify.json() or {}).get("mfa_enabled"):
+            logger.info("[2fa] %s ✅ %s成功，secret 已落库", normalized, "更换" if rotated else "补绑")
+            out = {
+                "ok": True,
+                "email": normalized,
+                "totp_secret": secret,
+                "factor_id": factor_id,
+            }
+            if rotated:
+                out["rotated"] = True
+            return out
+    logger.warning("[2fa] %s 激活已 200，但 mfa_info 复核未显示启用", normalized)
+    out = {
+        "ok": True,
+        "email": normalized,
+        "totp_secret": secret,
+        "factor_id": factor_id,
+        "warning": "mfa_info_not_updated",
+    }
+    if rotated:
+        out["rotated"] = True
+    return out
+
+
 def add_totp_2fa(
     email: str,
     *,
@@ -438,17 +565,6 @@ def add_totp_2fa(
     extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
     effective_proxy = str(proxy or "").strip() or str(extra.get("proxy") or "").strip()
 
-    def _close_flow(flow) -> None:
-        """释放重登链路占住的 HTTP 会话（curl_cffi 连接池不关会一直挂着）。"""
-        try:
-            session = getattr(flow, "session", None)
-            if session is not None:
-                close = getattr(session, "close", None)
-                if callable(close):
-                    close()
-        except Exception:
-            pass
-
     try:
         flow, result, _row = login_and_exchange(
             normalized, proxy=effective_proxy, otp_timeout=otp_timeout, save=True
@@ -468,84 +584,184 @@ def add_totp_2fa(
             return {"ok": False, "reason": "login_failed", "email": normalized}
 
         base = "https://chatgpt.com/backend-api/accounts"
-
-        def _headers(path: str) -> dict:
-            headers = flow._common_headers(f"https://chatgpt.com{path}")
-            headers["Authorization"] = f"Bearer {at}"
-            headers["Content-Type"] = "application/json"
-            return headers
-
         logger.info("[2fa] %s 检查当前绑定状态...", normalized)
         info_resp = flow.session.get(
-            f"{base}/mfa_info", headers=_headers("/backend-api/accounts/mfa_info"), timeout=30
+            f"{base}/mfa_info",
+            headers=_mfa_headers(flow, at, "/backend-api/accounts/mfa_info"),
+            timeout=30,
         )
         if info_resp.status_code == 200:
             info = info_resp.json() or {}
             if info.get("mfa_enabled"):
                 return {"ok": False, "reason": "already_bound", "email": normalized}
 
-        logger.info("[2fa] %s enroll TOTP（secret 只出现一次）...", normalized)
-        enroll = flow.session.post(
-            f"{base}/mfa/enroll",
-            headers=_headers("/backend-api/accounts/mfa/enroll"),
-            json={"factor_type": "totp"},
-            timeout=30,
-        )
-        if enroll.status_code != 200:
-            logger.warning("[2fa] enroll %s: %s", enroll.status_code, (enroll.text or "")[:200])
-            return {"ok": False, "reason": "enroll_failed", "email": normalized}
-        payload = enroll.json() or {}
-        secret = str(payload.get("secret") or "").strip()
-        session_id = str(payload.get("session_id") or "").strip()
-        factor_id = str((payload.get("factor") or {}).get("id") or "").strip()
-        if not secret or not session_id:
-            logger.warning("[2fa] enroll 响应缺 secret/session_id: %s", json.dumps(payload)[:200])
-            return {"ok": False, "reason": "enroll_failed", "email": normalized}
-
-        # ★先生效后落库的顺序不能反：激活成功后 secret 就再也取不回来了。
-        db.save_totp_early(normalized, secret, factor_id)
-        logger.info("[2fa] %s secret 已先落库，开始激活", normalized)
-
-        code = totp_now(secret)
-        activate = flow.session.post(
-            f"{base}/mfa/user/activate_enrollment",
-            headers=_headers("/backend-api/accounts/mfa/user/activate_enrollment"),
-            json={"code": code, "factor_type": "totp", "session_id": session_id},
-            timeout=30,
-        )
-        if activate.status_code != 200:
-            logger.warning(
-                "[2fa] activate %s: %s", activate.status_code, (activate.text or "")[:200]
-            )
-            return {
-                "ok": False,
-                "reason": "activate_failed",
-                "email": normalized,
-                "totp_secret": secret,
-                "factor_id": factor_id,
-            }
-
-        for delay in MFA_INFO_RETRY_DELAYS:
-            if delay:
-                time.sleep(delay)
-            verify = flow.session.get(
-                f"{base}/mfa_info", headers=_headers("/backend-api/accounts/mfa_info"), timeout=30
-            )
-            if verify.status_code == 200 and (verify.json() or {}).get("mfa_enabled"):
-                logger.info("[2fa] %s ✅ 补绑成功，secret 已落库", normalized)
-                return {
-                    "ok": True,
-                    "email": normalized,
-                    "totp_secret": secret,
-                    "factor_id": factor_id,
-                }
-        logger.warning("[2fa] %s 激活已 200，但 mfa_info 复核未显示启用", normalized)
-        return {
-            "ok": True,
-            "email": normalized,
-            "totp_secret": secret,
-            "factor_id": factor_id,
-            "warning": "mfa_info_not_updated",
-        }
+        return _enroll_and_activate_with_early_save(flow, at, normalized, rotated=False)
     finally:
         _close_flow(flow)
+
+
+def _disable_totp_factors(flow, at: str, normalized: str, fallback_factor_id: str = "") -> tuple[bool, str]:
+    """Query mfa_info and disable all active TOTP factors. Returns (ok, reason)."""
+    base = "https://chatgpt.com/backend-api/accounts"
+    info_resp = flow.session.get(
+        f"{base}/mfa_info",
+        headers=_mfa_headers(flow, at, "/backend-api/accounts/mfa_info"),
+        timeout=30,
+    )
+    if info_resp.status_code != 200:
+        logger.warning("[2fa] %s 查询 mfa_info 失败: %s", normalized, info_resp.status_code)
+        return False, "mfa_info_failed"
+
+    info = info_resp.json() or {}
+    factor_ids = _extract_totp_factor_ids(info, fallback_id=fallback_factor_id)
+    if not factor_ids:
+        if not info.get("mfa_enabled"):
+            return True, "already_disabled"
+        return False, "factor_id_missing"
+
+    for fid in factor_ids:
+        resp = flow.session.post(
+            f"{base}/mfa/user/disable_in_house",
+            headers=_mfa_headers(flow, at, "/backend-api/accounts/mfa/user/disable_in_house"),
+            json={"factor_id": fid},
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            logger.warning(
+                "[2fa] %s disable_in_house(%s) %s: %s",
+                normalized, fid, resp.status_code, (resp.text or "")[:200],
+            )
+            return False, "disable_failed"
+    return True, ""
+
+
+def disable_totp_2fa(
+    email: str,
+    *,
+    proxy: str = "",
+    otp_timeout: int = 180,
+) -> dict:
+    """Disable TOTP 2FA on OpenAI and clear local secret only after server confirms."""
+    from regix.storage import facade as db
+    from regix.services.codex_login import CodexLoginError, login_and_exchange
+
+    normalized = str(email or "").strip().lower()
+    row = db.get_registered(normalized)
+    if not row:
+        return {"ok": False, "reason": "not_found", "email": normalized}
+    if not str(row.get("password") or "").strip():
+        return {"ok": False, "reason": "password_missing", "email": normalized}
+
+    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+    effective_proxy = str(proxy or "").strip() or str(extra.get("proxy") or "").strip()
+
+    try:
+        flow, result, _row = login_and_exchange(
+            normalized, proxy=effective_proxy, otp_timeout=otp_timeout, save=True
+        )
+    except CodexLoginError as exc:
+        logger.warning("[2fa] %s 关闭2FA重登失败: %s", normalized, exc)
+        return {"ok": False, "reason": "login_failed", "email": normalized}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[2fa] %s 关闭2FA重登异常: %s", normalized, exc)
+        return {"ok": False, "reason": "login_failed", "email": normalized}
+
+    try:
+        at = str(result.get("access_token") or "").strip()
+        if not at:
+            return {"ok": False, "reason": "login_failed", "email": normalized}
+
+        ok, reason = _disable_totp_factors(
+            flow, at, normalized, fallback_factor_id=str(row.get("totp_factor_id") or "")
+        )
+        if not ok:
+            return {"ok": False, "reason": reason, "email": normalized}
+
+        db.clear_registered_totp(normalized)
+        logger.info("[2fa] %s 已关闭 TOTP 2FA 并清理本地 secret", normalized)
+        out: dict = {"ok": True, "email": normalized}
+        if reason == "already_disabled":
+            out["already_disabled"] = True
+        return out
+    finally:
+        _close_flow(flow)
+
+
+def rotate_totp_2fa(
+    email: str,
+    *,
+    proxy: str = "",
+    otp_timeout: int = 180,
+) -> dict:
+    """Replace an account's TOTP secret with a newly enrolled one (or bind if none)."""
+    from regix.storage import facade as db
+    from regix.services.codex_login import CodexLoginError, login_and_exchange
+
+    normalized = str(email or "").strip().lower()
+    row = db.get_registered(normalized)
+    if not row:
+        return {"ok": False, "reason": "not_found", "email": normalized}
+    if not str(row.get("totp_secret") or "").strip():
+        return add_totp_2fa(normalized, proxy=proxy, otp_timeout=otp_timeout)
+    if not str(row.get("password") or "").strip():
+        return {"ok": False, "reason": "password_missing", "email": normalized}
+
+    extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+    effective_proxy = str(proxy or "").strip() or str(extra.get("proxy") or "").strip()
+
+    try:
+        flow, result, _row = login_and_exchange(
+            normalized, proxy=effective_proxy, otp_timeout=otp_timeout, save=True
+        )
+    except CodexLoginError as exc:
+        logger.warning("[2fa] %s 换绑2FA重登失败: %s", normalized, exc)
+        return {"ok": False, "reason": "login_failed", "email": normalized}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[2fa] %s 换绑2FA重登异常: %s", normalized, exc)
+        return {"ok": False, "reason": "login_failed", "email": normalized}
+
+    try:
+        at = str(result.get("access_token") or "").strip()
+        if not at:
+            return {"ok": False, "reason": "login_failed", "email": normalized}
+
+        ok, reason = _disable_totp_factors(
+            flow, at, normalized, fallback_factor_id=str(row.get("totp_factor_id") or "")
+        )
+        if not ok:
+            # 卸载旧 factor 失败时绝不能清空旧 secret
+            return {"ok": False, "reason": reason, "email": normalized}
+
+        enrolled = _enroll_and_activate_with_early_save(flow, at, normalized, rotated=True)
+        if not enrolled.get("ok") and enrolled.get("reason") == "enroll_failed":
+            # 旧 factor 已在服务端卸载但新 enroll 失败：清理已失效的旧 secret
+            db.clear_registered_totp(normalized)
+            return {"ok": False, "reason": "disabled_but_enroll_failed", "email": normalized}
+        return enrolled
+    finally:
+        _close_flow(flow)
+
+
+def get_totp_code(email: str) -> dict:
+    """Compute the current 6-digit TOTP code and remaining validity seconds."""
+    from regix.storage import facade as db
+
+    normalized = str(email or "").strip().lower()
+    row = db.get_registered(normalized)
+    if not row:
+        return {"ok": False, "reason": "not_found", "email": normalized}
+    raw_secret = str(row.get("totp_secret") or "").strip()
+    if not raw_secret:
+        return {"ok": False, "reason": "no_totp", "email": normalized}
+    try:
+        secret = db.normalize_totp_secret(raw_secret)
+    except ValueError as exc:
+        return {"ok": False, "reason": f"invalid_secret: {exc}", "email": normalized}
+    now = int(time.time())
+    remaining = 30 - (now % 30)
+    return {
+        "ok": True,
+        "email": normalized,
+        "code": totp_now(secret),
+        "remaining": remaining,
+    }
