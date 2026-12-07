@@ -59,7 +59,9 @@ def build_mail_provider(email: str, *, allow_missing: bool = False):
         kind = (row.get("kind") or "outlook").strip().lower()
         if kind in {"outlook", "imap", "icloud_relay"}:
             try:
-                return create_mail_provider(kind, settings, row)
+                provider = create_mail_provider(kind, settings, row)
+                setattr(provider, "_allow_tm1", True)
+                return provider
             except (MailProviderError, ValueError) as exc:
                 raise CodexLoginError(f"构造 {kind} 邮箱客户端失败: {exc}") from exc
         if not allow_missing:

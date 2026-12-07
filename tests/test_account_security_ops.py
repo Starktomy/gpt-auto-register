@@ -230,6 +230,9 @@ class _FakePwFlow:
         self.calls.append(("submit_new_password", new_password, add_mode))
         return {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=abc"}
 
+    def follow_redirect_chain(self, cu):
+        return cu, cu
+
     def _consume_callback_for_session(self, cu):
         if self.behavior == "token_refresh_boom":
             raise RuntimeError("session refresh failed")
@@ -686,3 +689,92 @@ def test_fetch_web_session_after_codex_preserves_codex_at(monkeypatch):
         assert flow.result.access_token == "codex-at-123"
     finally:
         flow.session.close()
+
+
+def test_outlook_allow_tm1_flag(monkeypatch):
+    import mailkit
+    from regix.providers.mail.outlook import OutlookMailProvider
+
+    seen = []
+
+    def fake_wait(*args, **kwargs):
+        seen.append(kwargs.get("excluded_sender_domains"))
+        return "123456"
+
+    monkeypatch.setattr(mailkit, "wait_for_outlook_code", fake_wait)
+    p = OutlookMailProvider("u@outlook.com", "pw", "cid", "rt-12345678901234567890")
+    assert p.wait_for_otp("u@outlook.com", timeout=5) == "123456"
+    p._allow_tm1 = True
+    assert p.wait_for_otp("u@outlook.com", timeout=5) == "123456"
+    assert seen == [("tm1.openai.com",), ()]
+
+
+def test_change_password_reset_handles_email_otp_verification(monkeypatch, clean_db):
+    import regix.services.password_change as pc
+
+    clean_db.save_registered(
+        {
+            "email": "otp-reset@example.com",
+            "password": "OldPassword123!",
+            "access_token": _jwt(),
+        }
+    )
+
+    calls = []
+
+    class _OtpResetFlow(_FakePwFlow):
+        def authorize_continue(self, email, sentinel, **kwargs):
+            calls.append(("authorize_continue", kwargs.get("trace_step")))
+            return {
+                "page": {"type": "email_otp_verification"},
+                "continue_url": "https://auth.openai.com/email-verification",
+            }
+
+        def kickoff_otp_delivery(self, mode=""):
+            calls.append(("kickoff_otp_delivery", mode))
+            return True
+
+        def password_reset_send_otp(self):
+            raise AssertionError("should not call password_reset_send_otp in email_otp_verification state")
+
+    monkeypatch.setattr(pc, "build_mail_provider", lambda *a, **kw: SimpleNamespace(wait_for_otp=lambda *a, **kw: "112233"))
+    monkeypatch.setattr(
+        pc,
+        "AuthFlow",
+        lambda cfg, env_overrides=None, account_callback=None: _OtpResetFlow(cfg, env_overrides, account_callback),
+    )
+    res = pc.change_account_password("otp-reset@example.com", new_password="NewStrongPassword#9", mode="reset")
+    assert res["ok"] is True
+    assert res["mode"] == "reset"
+    assert ("kickoff_otp_delivery", "existing_change_pw_reset") in calls
+    assert clean_db.get_registered("otp-reset@example.com")["password"] == "NewStrongPassword#9"
+
+
+def test_change_password_uses_add_mode_when_eligible(monkeypatch, clean_db):
+    import regix.services.password_change as pc
+
+    clean_db.save_registered(
+        {
+            "email": "addpw@example.com",
+            "password": "OldPassword123!",
+            "access_token": _jwt(),
+        }
+    )
+
+    flow_holder = {}
+
+    def _make_flow(cfg, env_overrides=None, account_callback=None):
+        f = _FakePwFlow(cfg, env_overrides, account_callback, behavior="reauth_ok")
+        flow_holder["flow"] = f
+        return f
+
+    monkeypatch.setattr(pc, "_check_password_action", lambda row, proxy="": "add")
+    monkeypatch.setattr(pc, "AuthFlow", _make_flow)
+    res = pc.change_account_password("addpw@example.com", new_password="NewStrongPassword#Add", mode="auto")
+    assert res["ok"] is True
+    assert res["action"] == "add"
+    calls = flow_holder["flow"].calls
+    auth_call = [c for c in calls if c[0] == "get_auth_url"][0]
+    assert auth_call[1]["post_login_add_password"] == "true"
+    sub_call = [c for c in calls if c[0] == "submit_new_password"][0]
+    assert sub_call[2] is True

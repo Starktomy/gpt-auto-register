@@ -33,6 +33,7 @@ class OutlookMailProvider(MailProvider):
         self.last_persona = None
         self.catch_all_domain = email.split("@", 1)[1]
         self._dead = False
+        self._allow_tm1 = False
 
     @classmethod
     def from_config(cls, settings: dict, account: Optional[dict] = None):
@@ -91,13 +92,14 @@ class OutlookMailProvider(MailProvider):
         # The Outlook flow uses a strict send window, not the old-code fallback.
         issued = (datetime.fromtimestamp(issued_after, timezone.utc)
                   if issued_after is not None else datetime.now(timezone.utc))
+        excluded = () if getattr(self, "_allow_tm1", False) else ("tm1.openai.com",)
         try:
             return mailkit.wait_for_outlook_code(
                 self.email, client_id=self.client_id, refresh_token=self.refresh_token,
                 password=self.password, timeout=max(1, int(timeout)),
                 after=issued - timedelta(seconds=5), recipient=email_addr,
                 sender_domains=("openai.com", "chatgpt.com"),
-                excluded_sender_domains=("tm1.openai.com",), digits=6,
+                excluded_sender_domains=excluded, digits=6,
             )
         except mailkit.MailError as exc:
             raise MailProviderError(str(exc)) from exc
