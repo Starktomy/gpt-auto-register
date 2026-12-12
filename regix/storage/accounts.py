@@ -26,6 +26,64 @@ def parse_lines(text: str, kind: str = "") -> list[dict]:
     return parse_import_text(text or "", kind)
 
 
+def import_mail_aliases(rows: list[dict]) -> dict:
+    """别名入库（2026-12-08）：email=别名（注册地址），mailbox_email=父邮箱。
+
+    凭据直接抄父邮箱那一行（Outlook.com 别名和父号共用一套 Graph 凭据，
+    邮件也落进父邮箱）—— provider 侧认证用 mailbox_email、OTP 按收件人过滤
+    到别名，见 regix/providers/mail/outlook.py。
+
+    rows: ``[{"email": "alias@outlook.com", "mailbox_email": "parent@outlook.com"}, ...]``
+    父邮箱不在池里 / 别名已存在 → 跳过并计数，不抛（批量导入不该因一行卡死）。
+    """
+    now = time.time()
+    inserted = skipped = missing_parent = 0
+    with _lock, _db() as con:
+        for r in rows or []:
+            alias = str((r or {}).get("email") or "").strip().lower()
+            parent = str((r or {}).get("mailbox_email") or "").strip().lower()
+            if not alias or not parent or alias == parent:
+                skipped += 1
+                continue
+            p = con.execute(
+                "SELECT password, client_id, refresh_token, relay_url, kind "
+                "FROM outlook_accounts WHERE email=?",
+                (parent,),
+            ).fetchone()
+            if p is None:
+                missing_parent += 1
+                continue
+            exists = con.execute(
+                "SELECT email FROM outlook_accounts WHERE email=?", (alias,)
+            ).fetchone()
+            if exists is not None:
+                # 父邮箱换了 / 凭据轮换过 → 跟着更新，别名行重新可用
+                con.execute(
+                    "UPDATE outlook_accounts SET password=?, client_id=?, refresh_token=?, "
+                    "relay_url=?, mailbox_email=?, kind=?, status='available', "
+                    "imported_at=?, fail_reason=NULL WHERE email=?",
+                    (p["password"], p["client_id"], p["refresh_token"], p["relay_url"],
+                     parent, p["kind"] or "outlook", now, alias),
+                )
+                skipped += 1
+                continue
+            con.execute(
+                "INSERT INTO outlook_accounts(email, password, client_id, refresh_token, "
+                "relay_url, mailbox_email, kind, status, imported_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'available', ?)",
+                (alias, p["password"], p["client_id"], p["refresh_token"], p["relay_url"],
+                 parent, p["kind"] or "outlook", now),
+            )
+            inserted += 1
+        con.commit()
+    return {
+        "parsed": len(rows or []),
+        "inserted": inserted,
+        "skipped": skipped,
+        "missing_parent": missing_parent,
+    }
+
+
 def import_accounts(text: str, kind: str = "") -> dict:
     """批量入库。已存在的 email 仅在凭证变化时更新。
 

@@ -25,11 +25,16 @@ class OutlookMailProvider(MailProvider):
     import_placeholder = "xxx@hotmail.com----Pass123----9e5f94bc-xxxx----M.C5xx_xxx"
     config_fields: list[ConfigField] = []
 
-    def __init__(self, email: str, password: str, client_id: str, refresh_token: str):
+    def __init__(self, email: str, password: str, client_id: str, refresh_token: str,
+                 mailbox_email: str = ""):
         self.email = email
         self.password = password
         self.client_id = client_id
         self.refresh_token = refresh_token
+        # 别名支持：email 是**注册地址**（可以是别名），mailbox_email 是真正收信的
+        # 父邮箱。mailkit 认证用 mailbox_email，OTP 按 recipient 过滤到注册地址
+        # —— Outlook.com 的别名邮件本来就落进父邮箱（2026-12-08 实测）。
+        self.mailbox_email = (mailbox_email or email).strip().lower()
         self.last_persona = None
         self.catch_all_domain = email.split("@", 1)[1]
         self._dead = False
@@ -44,6 +49,7 @@ class OutlookMailProvider(MailProvider):
             password=account.get("password", ""),
             client_id=account["client_id"],
             refresh_token=account["refresh_token"],
+            mailbox_email=str(account.get("mailbox_email") or ""),
         )
 
     @classmethod
@@ -95,7 +101,7 @@ class OutlookMailProvider(MailProvider):
         excluded = () if getattr(self, "_allow_tm1", False) else ("tm1.openai.com",)
         try:
             return mailkit.wait_for_outlook_code(
-                self.email, client_id=self.client_id, refresh_token=self.refresh_token,
+                self.mailbox_email, client_id=self.client_id, refresh_token=self.refresh_token,
                 password=self.password, timeout=max(1, int(timeout)),
                 after=issued - timedelta(seconds=5), recipient=email_addr,
                 sender_domains=("openai.com", "chatgpt.com"),

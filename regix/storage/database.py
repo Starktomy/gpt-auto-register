@@ -82,6 +82,7 @@ def _init_db_on(con: sqlite3.Connection) -> None:
             client_id       TEXT,
             refresh_token   TEXT,
             relay_url       TEXT,       -- 中转取码 URL（icloud 类用，其余留空）
+            mailbox_email   TEXT,       -- 别名行用：认证用这个父邮箱，收件人仍是 email
             kind            TEXT NOT NULL DEFAULT 'outlook',
                             -- 邮箱类型，对应 mail_providers 注册表的 kind
             status          TEXT NOT NULL DEFAULT 'available',
@@ -297,6 +298,11 @@ def _init_db_on(con: sqlite3.Connection) -> None:
         con.commit()
     if "relay_url" not in acc_cols:
         con.execute("ALTER TABLE outlook_accounts ADD COLUMN relay_url TEXT")
+        con.commit()
+    if "mailbox_email" not in acc_cols:
+        # 别名支持（2026-12-08）：别名行的 email 是注册地址，mailbox_email 是
+        # 真正收信的父邮箱 —— 认证走父邮箱，OTP 按收件人过滤到别名。
+        con.execute("ALTER TABLE outlook_accounts ADD COLUMN mailbox_email TEXT")
         con.commit()
     # 索引建在补列之后，否则老库上 CREATE INDEX 会因为没有 kind 列而失败
     con.execute(
