@@ -561,10 +561,20 @@ def _registered_where(filt: str, search: str = "") -> tuple[str, list]:
         clauses.append(
             "json_extract(extra_json, '$.plus_check.status') IN ('plus_eligible', 'plus_active')"
         )
+    elif filt == "plus_active":
+        clauses.append("json_extract(extra_json, '$.plus_check.status') = 'plus_active'")
+    elif filt == "plus_eligible":
+        clauses.append("json_extract(extra_json, '$.plus_check.status') = 'plus_eligible'")
     elif filt == "banned":
         clauses.append("json_extract(extra_json, '$.plus_check.status') = 'banned'")
     elif filt == "token_invalid":
         clauses.append("json_extract(extra_json, '$.plus_check.status') = 'token_invalid'")
+    elif filt == "error":
+        clauses.append("json_extract(extra_json, '$.plus_check.status') = 'error'")
+    elif filt == "no_at":
+        clauses.append("json_extract(extra_json, '$.plus_check.status') = 'no_at'")
+    elif filt == "team_trial":
+        clauses.append("json_extract(extra_json, '$.plus_check.team_trial_eligible') IN (1, 'true')")
     q = (search or "").strip().lower()
     if q:
         clauses.append("lower(email) LIKE ?")

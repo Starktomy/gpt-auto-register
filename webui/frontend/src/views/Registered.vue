@@ -49,13 +49,38 @@ const disabling2fa = ref('')
 const pushingPanel = ref('')
 let _controller = null
 
-const PLUS_TYPE = {
-  plus_eligible: 'success',
-  plus_active: 'primary',
-  free: 'warning',
-  token_invalid: 'danger',
-  banned: 'danger',
-  error: 'danger',
+const CHECK_ERROR_STATUSES = new Set(['token_invalid', 'no_at', 'error', 'banned'])
+function isCheckError(check) { return CHECK_ERROR_STATUSES.has(check?.status) }
+// 套餐 → 点色（旧 Plus状态列的点风格保留，按套餐分色）
+const PLAN_DOT = {
+  free: 'info',
+  plus: 'primary',
+  pro: 'danger',
+  team: 'success',
+  business: 'success',
+  enterprise: 'warning',
+  go: 'warning',
+  pro_200: 'danger',
+}
+function planDotType(check) {
+  if (isCheckError(check)) return 'danger'
+  return PLAN_DOT[String(check?.current_plan_type || 'free').toLowerCase()] || 'info'
+}
+function planText(check) {
+  if (!check) return ''
+  if (isCheckError(check)) return check.label || check.status
+  return check.plan_label || 'Free'
+}
+function offersOf(row) {
+  const c = plusOf(row)
+  if (!c || isCheckError(c)) return []
+  const out = []
+  // 后端新数据把活动富标签（如「Plus 优惠: 你已获得…」）放进了 offers；
+  // 这两条兜底只服务旧存量数据，且防重复。
+  if (c.plus_trial_eligible && !(c.offers || []).some(o => String(o).includes('Plus'))) out.push('可领 Plus 试用')
+  if (c.team_trial_eligible && !(c.offers || []).some(o => String(o).includes('Team'))) out.push('可领 Team 试用')
+  for (const o of c.offers || []) if (!out.includes(o)) out.push(o)
+  return out
 }
 function plusOf(row) { return row.plus_check || null }
 
@@ -562,15 +587,19 @@ onDeactivated(() => {
 
       <el-space wrap style="margin-bottom: 12px">
         <el-button @click="load(false)"><el-icon><Refresh /></el-icon>刷新</el-button>
-        <el-select v-model="filter" style="width: 130px" @change="load(true)">
+        <el-select v-model="filter" style="width: 150px" @change="load(true)">
           <el-option label="全部" value="all" />
+          <el-option label="未检测" value="unchecked" />
+          <el-option label="Plus 生效中" value="plus_active" />
+          <el-option label="有Plus促销" value="plus_eligible" />
+          <el-option label="有Team促销" value="team_trial" />
+          <el-option label="Free" value="free" />
+          <el-option label="凭证失效 (401)" value="token_invalid" />
+          <el-option label="查询失败" value="error" />
+          <el-option label="无 AT" value="no_at" />
+          <el-option label="已封号" value="banned" />
           <el-option label="有 RT" value="has_rt" />
           <el-option label="无 RT" value="no_rt" />
-          <el-option label="未检测" value="unchecked" />
-          <el-option label="Free" value="free" />
-          <el-option label="可领Plus" value="plus" />
-          <el-option label="已封号" value="banned" />
-          <el-option label="凭证失效" value="token_invalid" />
         </el-select>
         <el-select
           v-model="form.proxy" filterable clearable allow-create default-first-option
@@ -659,15 +688,21 @@ onDeactivated(() => {
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="Plus状态" width="118">
+        <el-table-column label="套餐" width="130">
           <template #default="{ row }">
-            <StatusDot v-if="plusOf(row)" :type="PLUS_TYPE[plusOf(row).status] || 'info'" :text="plusOf(row).label" />
-            <span v-else class="hint">—</span>
+            <StatusDot v-if="plusOf(row)" :type="planDotType(plusOf(row))" :text="planText(plusOf(row))" />
+            <span v-else class="hint">未检测</span>
           </template>
         </el-table-column>
-        <el-table-column label="套餐" width="96">
+        <el-table-column label="优惠" width="200">
           <template #default="{ row }">
-            <span v-if="plusOf(row)?.plan_label">{{ plusOf(row).plan_label }}</span>
+            <template v-if="offersOf(row).length">
+              <el-tooltip :content="offersOf(row).join('、')" placement="top">
+                <el-tag size="small" type="warning" effect="plain">
+                  {{ offersOf(row)[0] }}{{ offersOf(row).length > 1 ? ` +${offersOf(row).length - 1}` : '' }}
+                </el-tag>
+              </el-tooltip>
+            </template>
             <span v-else class="hint">—</span>
           </template>
         </el-table-column>

@@ -6,7 +6,7 @@ import base64
 import json
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import quote
@@ -72,6 +72,16 @@ class AccountPlanResult:
     renews_at: datetime | None
     plus_trial_eligible: bool
     plus_trial_campaign_id: str | None
+    # Team 试用资格（与 plus 同构：eligible_promo_campaigns 里的 team* 活动）。
+    # Team 没有独立的 is_eligible_for_* 布尔字段，活动 id 是唯一可靠信号。
+    team_trial_eligible: bool = False
+    team_trial_campaign_id: str | None = None
+    # 除套餐本身之外的优惠/权益摘要（折扣、试用、免费订阅、促销活动、
+    # 各类资格标志…）。已知字段翻译，未知字段保留原始 key。纯展示，不含密钥。
+    offers: tuple[str, ...] = ()
+    # eligible_promo_campaigns 全量原始值 {活动 key: 完整原始 dict} ——
+    # metadata（文案/折扣/时长）全保留，上游新增活动类型不用改代码。
+    promo_campaigns: dict[str, Any] = field(default_factory=dict)
     http_status: int = 200
     attempt_count: int = 1
     elapsed_ms: int = 0
@@ -132,6 +142,234 @@ def _parse_datetime(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _short_date(value) -> str:
+    """'2027-01-07T02:28:20+00:00' → '2027-01-07'；解析不了返回空串。"""
+    text = str(value or "").strip()
+    return text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else ""
+
+
+def _offer_expiry(d: dict) -> str:
+    """从任意优惠结构里找到期日（YYYY-MM-DD）；找不到返回空串。
+
+    已知键优先，未知键按名字猜（含 expir / 以 _end、_until 结尾）——
+    上游改了字段名也能带上到期日。
+    """
+    if not isinstance(d, dict):
+        return ""
+    for key in (
+        "discount_expires_at", "expires_at", "expires", "expiry", "expiration",
+        "end_time", "ends_at", "end_date", "valid_until",
+    ):
+        date = _short_date(d.get(key))
+        if date:
+            return date
+    for key, value in d.items():
+        name = str(key).casefold()
+        if any(marker in name for marker in ("expir", "until", "end")):
+            date = _short_date(value)
+            if date:
+                return date
+    return ""
+
+
+def _discount_label(discount: dict) -> str:
+    amount = discount.get("amount")
+    try:
+        amount_text = f"{float(amount):g}"
+    except (TypeError, ValueError):
+        amount_text = str(amount or "")
+    dtype = str(discount.get("discount_type") or "").casefold()
+    if dtype == "percentage":
+        label = f"{amount_text}% 折扣"
+    elif dtype in ("amount", "fixed"):
+        label = f"-${amount_text} 折扣"
+    else:
+        label = "折扣"
+    expires = _offer_expiry(discount)
+    return f"{label}(至 {expires})" if expires else label
+
+
+# 已知优惠标志 → 中文。表里没有的（上游以后新增的）照样展示，只是用原始 key。
+# 注意:has_eligible_promotion 只作兜底（有活动标签时不重复显示），见 _extract_offers。
+_OFFER_FLAG_LABELS = {
+    "has_eligible_promotion": "可享促销",
+    "is_eligible_for_yearly_plus_subscription": "年付 Plus 可购",
+    "is_eligible_for_pro_200_pause_2026_09": "Pro 200 暂停优惠",
+    "is_eligible_for_cp": "可用 CP",
+}
+
+# 会被当作「优惠标志」扫描的 key 前缀。上游新增 is_eligible_for_xxx 之类
+# 自动被捡到并原样展示，不用改代码。
+_OFFER_FLAG_PREFIXES = ("is_eligible_for", "has_eligible", "eligible_for", "is_pro_")
+
+# 已证实的平台级噪音（2026-12-12 实网 7 号原始响应 + 277 号库内分布验证）：
+#   is_pro_200_purchase_available                      7/7 true
+#   is_eligible_for_yearly_plus_new_user_subscription  ⟺ free（154/154 free 全亮）
+#   is_eligible_for_yearly_plus_existing_user_sub…     ⟺ 付费过
+#   is_eligible_for_free_thinking_preview_upsell       ⟺ 非付费
+# 这些只反映「当前是否付费」这类账号状态，不代表该号有任何特殊优惠，展示全是垃圾。
+_OFFER_FLAG_NOISE = frozenset({
+    "is_eligible_for_yearly_plus_new_user_subscription",
+    "is_eligible_for_yearly_plus_existing_user_subscription",
+    "is_pro_200_purchase_available",
+    "is_eligible_for_free_thinking_preview_upsell",
+})
+
+# 活动计划名 → 展示名。未知 key 原样。
+_CAMPAIGN_PLAN_LABELS = {
+    "plus": "Plus",
+    "team": "Team",
+    "pro": "Pro",
+    "go": "Go",
+    "business": "Business",
+    "enterprise": "Enterprise",
+}
+
+
+def _promo_campaigns(item: dict) -> dict[str, Any]:
+    """eligible_promo_campaigns 全量存原始值：{活动 key: 完整原始 dict}。
+
+    metadata（标题/折扣/时长/文案…）全保留——上游以后加了新活动类型
+    （如 team / pro / 新优惠）或 metadata 新字段，都在这里，不用改代码。
+    """
+    campaigns = item.get("eligible_promo_campaigns")
+    out: dict[str, Any] = {}
+    if isinstance(campaigns, dict):
+        for key, value in campaigns.items():
+            out[str(key)] = value
+    return out
+
+
+def _campaign_label(key: str, value: Any) -> str:
+    """把一条 eligible_promo_campaigns 变成人类可读标签（2026-12-12 实网验证）。
+
+    实网样本 athens（3 个月 Plus 5 折）：
+      metadata.summary 已是 OpenAI 官方中文文案「你已获得 3 个月的 Plus 套餐
+      优惠促销代码。」，优先用它；没有则 title → promotion_type_label → id。
+    promotion_type=trial 时前缀「试用」，其它「优惠」。
+    offer_eligibility_expires_at 有值时带上资格到期日。
+    """
+    plan = _CAMPAIGN_PLAN_LABELS.get(str(key).casefold(), str(key))
+    if not isinstance(value, dict):
+        return f"{plan}优惠: {_raw_summary(value, 48)}"
+    meta = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
+    promo_type = str(meta.get("promotion_type") or "").casefold()
+    head = f"{plan}试用" if promo_type == "trial" else f"{plan}优惠"
+    text = (
+        meta.get("summary")
+        or meta.get("title")
+        or meta.get("promotion_type_label")
+        or value.get("id")
+        or key
+    )
+    text = str(text).strip()[:60] or str(key)
+    label = f"{head}: {text}"
+    expires = _offer_expiry(value)
+    return f"{label}(资格至 {expires})" if expires else label
+
+
+def _raw_summary(value: Any, limit: int = 80) -> str:
+    """未知结构压成一行原始摘要（不翻译，但也不丢）。"""
+    try:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        text = str(value)
+    return text[:limit]
+
+
+def _extract_offers(item: dict, entitlement: dict) -> tuple[str, ...]:
+    """汇总除套餐本身之外的优惠/权益（2026-12-12 重设计，按实网原始响应分层）。
+
+    分层原则（证据见 _OFFER_FLAG_NOISE 注释）：
+      1. 逐号真实优惠 —— 促销活动（含 plus/team，用 OpenAI 官方文案生成富标签）
+         / 试用 / 免费订阅 / 计划变更
+      2. 生效订阅上的折扣已享受（applied），不展示；
+         到期/续费时间走 expires_at / renews_at 字段
+      3. 平台级默认资格 —— 全亮标志不展示（_OFFER_FLAG_NOISE）
+      4. has_eligible_promotion 降为兜底 —— 有活动标签时不重复显示
+      5. eligible_offers 的可购列表不展示 —— 有促销资格的号全是同一串，噪音
+      6. 未知未来字段 —— 原样展示（前缀扫描 + 原始摘要），不丢不翻译
+    """
+    offers: list[str] = []
+
+    discounts: list[dict] = []
+    raw_list = entitlement.get("applied_discounts")
+    if isinstance(raw_list, list):
+        discounts += [d for d in raw_list if isinstance(d, dict)]
+    single = entitlement.get("discount")
+    if isinstance(single, dict) and single not in discounts:
+        discounts.append(single)
+    # 生效订阅上的折扣已经享受(applied),不是可领优惠,不进 offers;
+    # 到期/续费时间已存在 expires_at / renews_at 字段,计费风险不靠这里展示
+    has_active_sub = entitlement.get("has_active_subscription") is True
+    for d in discounts:
+        if has_active_sub:
+            continue
+        offers.append(_discount_label(d))
+
+    trial = entitlement.get("trial")
+    if isinstance(trial, dict) and trial:
+        ends = _offer_expiry(trial)
+        offers.append(f"试用(至 {ends})" if ends else "试用中")
+
+    if entitlement.get("is_active_subscription_gratis") is True:
+        offers.append("免费订阅")
+    change = entitlement.get("scheduled_plan_change")
+    if isinstance(change, dict) and change:
+        offers.append("计划变更: " + _raw_summary(change, 60))
+
+    # 促销活动:全量（含 plus/team），metadata 富标签
+    campaigns_raw = item.get("eligible_promo_campaigns")
+    if isinstance(campaigns_raw, dict):
+        for key, value in campaigns_raw.items():
+            offers.append(_campaign_label(str(key), value))
+
+    # TBO 升级推销:实网 5/5 付费号全亮,是平台对付费用户的默认推销位,
+    # 只反映「当前已付费」,不是逐号优惠,不展示(tbo_config.pro_upsell_eligible
+    # 同理,free 号全亮)
+
+    # 标志位:已知前缀全部扫描(true 才展示),未知 key 原样展示;
+    # 实测全亮的平台级标志(_OFFER_FLAG_NOISE)不展示
+    has_promotion = False
+    for key, value in item.items():
+        if not isinstance(key, str) or value is not True:
+            continue
+        if key in _OFFER_FLAG_NOISE:
+            continue
+        if not key.startswith(_OFFER_FLAG_PREFIXES):
+            continue
+        if key == "has_eligible_promotion":
+            has_promotion = True
+            continue  # 兜底语义:循环结束再决定是否展示
+        offers.append(_OFFER_FLAG_LABELS.get(key, key))
+
+    # 权益:逐条展示(名字 + 到期日),结构未知就原始摘要
+    account = item.get("account") if isinstance(item.get("account"), dict) else {}
+    benefits = entitlement.get("applied_benefits")
+    if isinstance(benefits, list):
+        for b in benefits:
+            if isinstance(b, dict):
+                name = b.get("name") or b.get("benefit_id") or b.get("id") or b.get("type") or b.get("benefit") or _raw_summary(b, 60)
+                expires = _offer_expiry(b)
+                offers.append("权益 " + str(name) + (f"(至 {expires})" if expires else ""))
+            elif b:
+                offers.append("权益 " + str(b)[:60])
+    elif benefits:
+        offers.append("applied_benefits: " + _raw_summary(benefits))
+
+    for key in ("promo_data", "trial_state"):
+        value = account.get(key)
+        if value:
+            offers.append(f"{key}: " + _raw_summary(value))
+
+    # has_eligible_promotion 兜底:活动标签已经说明一切,仅在没有任何
+    # 活动时保留这个信号(上游可能有不带 campaign 的促销码场景)
+    if has_promotion and not campaigns_raw:
+        offers.append("可享促销")
+
+    return tuple(dict.fromkeys(offers))
+
+
 def parse_accounts_check(
     data: dict[str, Any],
     *,
@@ -177,6 +415,12 @@ def parse_accounts_check(
     plus_campaign = campaigns.get("plus")
     if not isinstance(plus_campaign, dict):
         plus_campaign = None
+    # Team 试用：campaigns 里 key 以 team 开头（team / team_trial / team_monthly…）
+    team_campaign = None
+    for key, value in campaigns.items():
+        if str(key).casefold().startswith("team") and isinstance(value, dict):
+            team_campaign = value
+            break
     raw_plan_type = account.get("plan_type") or claims.claim_plan_type
     raw_subscription_plan = entitlement.get("subscription_plan")
     plan_type = str(raw_plan_type) if raw_plan_type else None
@@ -188,6 +432,7 @@ def parse_accounts_check(
     ).casefold() == "chatgptfreeplan"
     account_id = account.get("account_id")
     campaign_id = plus_campaign.get("id") if plus_campaign else None
+    team_campaign_id = team_campaign.get("id") if team_campaign else None
 
     return AccountPlanResult(
         checked_at=(checked_at or datetime.now(timezone.utc)).astimezone(timezone.utc),
@@ -199,13 +444,17 @@ def parse_accounts_check(
         renews_at=_parse_datetime(entitlement.get("renews_at")),
         plus_trial_eligible=bool(is_free and plus_campaign),
         plus_trial_campaign_id=str(campaign_id) if campaign_id else None,
+        team_trial_eligible=bool(is_free and team_campaign),
+        team_trial_campaign_id=str(team_campaign_id) if team_campaign_id else None,
+        offers=_extract_offers(item, entitlement),
+        promo_campaigns=_promo_campaigns(item),
     )
 
 
 def plan_request_headers(
     access_token: str,
     *,
-    language: str = "zh-CN",
+    language: str = "en-US",
     device_id: str | None = None,
 ) -> dict[str, str]:
     token = normalize_access_token(access_token)
@@ -226,6 +475,27 @@ def plan_request_headers(
     return headers
 
 
+def tz_offset_minutes(zone: str | None) -> str:
+    """IANA 时区 → accounts/check 的 timezone_offset_min（北京=-480 的语义）。
+
+    跟着账号指纹的时区走 —— 出口 IP 在美国、声称北京时间是每次测活都在
+    发的地理矛盾（2026-12-12 审计）。解析失败回退美东。
+    """
+    from zoneinfo import ZoneInfo
+
+    def _offset(name: str) -> str:
+        return str(-int(datetime.now(ZoneInfo(name)).utcoffset().total_seconds() // 60))
+
+    for name in (str(zone or "").strip(), "America/New_York"):
+        if not name:
+            continue
+        try:
+            return _offset(name)
+        except Exception:  # noqa: BLE001 - 坏时区名回退下一档
+            continue
+    return "-300"
+
+
 def _retryable_status(status: int) -> bool:
     return status in {408, 409, 425, 429} or status >= 500
 
@@ -242,12 +512,21 @@ def check_account_plan(
     *,
     proxy_url: str = "",
     device_id: str = "",
-    timezone_offset_min: str = "-480",
+    impersonate: str = "",
+    language: str = "en-US",
+    timezone_offset_min: str = "",
     timeout_seconds: float = 15.0,
     max_attempts: int = 2,
     retry_delay_seconds: float = 1.5,
     session_factory: Callable[[], Any] | None = None,
 ) -> AccountPlanResult:
+    """查一个号的套餐/优惠。
+
+    身份一致性（2026-12-12 审计修复）：impersonate / language /
+    timezone_offset_min 由调用方按**账号粘住的指纹**传进来 —— Safari 注册的
+    号测活也是 Safari，语言/时区跟注册身份走。没有指纹的号回退 chrome150 /
+    en-US / 美东，不再写死 chrome110 + zh-CN + 北京时区。
+    """
     token = normalize_access_token(access_token)
     if not token:
         raise PlanCheckError("access_token_missing")
@@ -257,7 +536,10 @@ def check_account_plan(
 
     attempts = max(1, min(4, int(max_attempts)))
     timeout_value = max(1.0, min(60.0, float(timeout_seconds)))
-    url = f"{ACCOUNTS_CHECK_URL}?timezone_offset_min={quote(str(timezone_offset_min))}"
+    session_impersonate = impersonate or pick_impersonate("chrome", prefer="chrome150")
+    effective_language = language or "en-US"
+    offset = timezone_offset_min or tz_offset_minutes("")
+    url = f"{ACCOUNTS_CHECK_URL}?timezone_offset_min={quote(str(offset))}"
     started = time.monotonic()
     last_error: PlanCheckError | None = None
 
@@ -270,12 +552,16 @@ def check_account_plan(
                 if session_factory is not None
                 else create_http_session(
                     proxy=proxy_url or None,
-                    impersonate=pick_impersonate("chrome", prefer="chrome110"),
+                    impersonate=session_impersonate,
                 )
             )
             response = session.get(
                 url,
-                headers=plan_request_headers(token, device_id=device_id or None),
+                headers=plan_request_headers(
+                    token,
+                    language=effective_language,
+                    device_id=device_id or None,
+                ),
                 allow_redirects=False,
                 timeout=timeout_value,
             )
@@ -386,7 +672,7 @@ def result_to_check_dict(result: AccountPlanResult) -> dict:
         label = f"{plan_label} 生效中"
     elif result.plus_trial_eligible:
         status = "plus_eligible"
-        label = "可领 Plus 试用"
+        label = "有 Plus 促销"
     else:
         status = "free"
         label = "Free"
@@ -403,6 +689,10 @@ def result_to_check_dict(result: AccountPlanResult) -> dict:
         "renews_at": result.renews_at.isoformat() if result.renews_at else None,
         "plus_trial_eligible": result.plus_trial_eligible,
         "plus_trial_campaign_id": result.plus_trial_campaign_id,
+        "team_trial_eligible": result.team_trial_eligible,
+        "team_trial_campaign_id": result.team_trial_campaign_id,
+        "offers": list(result.offers),
+        "promo_campaigns": dict(result.promo_campaigns),
         "http_status": result.http_status,
     }
 
@@ -441,16 +731,37 @@ def check_registered_plan(
     if not row:
         return {"status": "not_found", "label": "未找到"}
 
+    # 身份一致性:测活沿用这个号粘住的指纹(Safari 注册就还是 Safari),语言/
+    # 时区跟指纹走。没指纹(老号)回退 chrome150/en-US/美东 —— 下次重登会把
+    # 本次用的指纹存上,之后测活就固定了。每次 _run_once 都重读:重登后可能
+    # 刚粘了新指纹,重试得跟上。
+    from regix.services.fingerprint_ops import load_sticky_fingerprint
+
     def _run_once(target_row: dict) -> tuple[dict, str]:
         token = str(target_row.get("access_token") or "").strip()
         if not token:
             return {"status": "no_at", "label": "无AT"}, "access_token_missing"
         device = str(device_id or target_row.get("device_id") or "").strip()
+        sticky_fp = load_sticky_fingerprint(email) or {}
+        fp_impersonate = str(sticky_fp.get("impersonate") or "")
+        fp_language = str(sticky_fp.get("lang") or "") or "en-US"
+        fp_offset = tz_offset_minutes(str(sticky_fp.get("timezone") or ""))
+        if fp_impersonate:
+            logger.info(
+                "[plan_check] %s 沿用指纹 %s lang=%s tz=%s",
+                email,
+                fp_impersonate,
+                fp_language,
+                fp_offset,
+            )
         try:
             result = check_account_plan(
                 token,
                 proxy_url=proxy_url,
                 device_id=device,
+                impersonate=fp_impersonate,
+                language=fp_language,
+                timezone_offset_min=fp_offset,
             )
             return result_to_check_dict(result), ""
         except PlanCheckError as exc:
