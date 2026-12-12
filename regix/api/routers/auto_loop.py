@@ -33,6 +33,9 @@ class AutoLoopStartReq(BaseModel):
     allow_existing_login: bool = True
     cool_down_seconds: float = 3.0  # 每个 worker 跑完后冷却（防风控）
     target_count: int = 0        # 目标成功数（0=不限量，达标自动停止）
+    # TOTP 延迟绑定上限秒数:注册完成后随机停顿 [0.4x, x] 再绑(去批量特征)。
+    # 0 = 旧行为(注册流程内秒绑)。默认 120。
+    totp_delay_seconds_max: int = 120
     # 批量页已放开关且**默认开**（主人要求每个号都绑）。
     # 这里的 default 仍保持 False —— 它只在「前端没传这个字段」时生效，
     # 是给旧前端缓存 / 直接打 API 的保守兜底：漏传时宁可不绑，也不要

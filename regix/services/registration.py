@@ -8,7 +8,9 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import random
 import threading
+import time
 import traceback
 import uuid
 from pathlib import Path
@@ -247,6 +249,9 @@ def _do_register(
         otp_timeout: int
         allow_existing_login: bool
     """
+    # TOTP 延迟绑定上限秒数(0 = 沿用旧行为:mid-flow 钩子里秒绑)
+    totp_delay_max = int(options.get("totp_delay_seconds_max") or 0)
+
     # 先认领本线程，再挂 handler —— 顺序不能反：中间要是有日志产生，
     # 没打标记的话会被广播到其他并发 run 的日志里去。
     _current_run.run_id = run_id
@@ -399,7 +404,13 @@ def _do_register(
             sms_callback=_build_sms_callback(run_id),
             env_overrides=env_overrides,
             on_password=_save_password_early,
-            on_session_ready=_bind_2fa_hook if options.get("want_2fa") else None,
+            # 延迟绑定时跳过 mid-flow 钩子:注册完成 → 随机停顿 → 再绑
+            # （批量特征修复,2026-12-12;见下方 want_2fa 块注释）
+            on_session_ready=(
+                _bind_2fa_hook
+                if options.get("want_2fa") and totp_delay_max <= 0
+                else None
+            ),
             account_callback=_account_callback_for_flow,
         )
         _emit_status(run_id, "phase", {"phase": "starting", "email": email})
@@ -508,12 +519,25 @@ def _do_register(
         #   失败仅告警、绝不废掉已注册成功的号；secret 一次性下发，成功即随 d 落库+推前端。
         #   ⚠️ 入口条件**不查密码**：快路径只要 access_token。密码只是慢路径
         #      （重走 login 链）的前提，所以判断挪到回落那一步再做。
+        #   延迟绑定（2026-12-12 批量特征修复）：totp_delay_max > 0 时不装
+        #   mid-flow 钩子（上面 AuthFlow 已跳过），注册完成后随机停顿
+        #   [0.4x, x] 再绑 —— 真实用户不会注册完几秒就上 TOTP，秒级绑定是
+        #   批量注册的可识别签名（12-08 批 267 个号被整批吊销的候选特征之一）。
         if options.get("want_2fa"):
             _emit_status(run_id, "phase", {"phase": "binding_2fa", "email": d.get("email")})
             try:
                 from .two_factor import bind_totp_2fa, bind_totp_2fa_inline
                 # 钩子（Codex 授权之前那次）已经绑好就直接用，别再打一遍 enroll
                 tinfo = dict(_tfa_box) if _tfa_box.get("secret") else None
+                if not tinfo and totp_delay_max > 0:
+                    wait = random.uniform(totp_delay_max * 0.4, totp_delay_max)
+                    logging.getLogger("registrar").info(
+                        f"[register] 2FA 延迟绑定:停顿 {wait:.0f}s 再绑(去批量特征)"
+                    )
+                    # 分片睡:外部要停(auto-loop 优雅停止)最多等一片 5s
+                    deadline = time.monotonic() + wait
+                    while time.monotonic() < deadline:
+                        time.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
                 if not tinfo:
                     tinfo = bind_totp_2fa_inline(flow, full.get("access_token", ""))
                 if not (tinfo and tinfo.get("secret")):

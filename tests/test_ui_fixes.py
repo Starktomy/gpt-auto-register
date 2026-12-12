@@ -74,8 +74,12 @@ def test_2fa_switch_is_passed_to_worker_and_hook():
     assert "await nextTick()" in form
     assert "if (!_applying) dirty.add(key)" in form
     assert "want_2fa: form.value.autoWant2fa" in auto_view
-    assert 'on_session_ready=_bind_2fa_hook if options.get("want_2fa") else None' in registration
+    # want_2fa 才装钩子;totp_delay_seconds_max>0(延迟绑定)时跳过钩子,
+    # 注册完成后随机停顿再绑(见 want_2fa 块)
+    assert '_bind_2fa_hook' in registration
+    assert 'if options.get("want_2fa") and totp_delay_max <= 0' in registration
     assert 'if options.get("want_2fa"):' in registration
+    assert 'totp_delay_seconds_max' in registration
     assert "2FA绑定=" in registration
 
 
