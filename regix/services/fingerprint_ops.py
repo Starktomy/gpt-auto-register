@@ -30,6 +30,22 @@ FINGERPRINT_TTL_DAYS = 45
 FINGERPRINT_MAX_USES = 30
 
 
+def sticky_impersonate(email: str) -> str:
+    """这个号该用的 TLS 指纹（对既有账号的任何操作都用它，别再写死版本）。
+
+    有粘住的指纹 → 沿用（Safari 注册的号一辈子是 Safari，直到 TTL/封禁换新）；
+    没有（老号）→ chrome150（2026 年的活版本）。每次重登/测活成功都会把
+    本次指纹粘住，所以「没有」只是暂时的。
+    """
+    fp = load_sticky_fingerprint(str(email or "").strip().lower()) or {}
+    imp = str(fp.get("impersonate") or "")
+    if imp:
+        return imp
+    from regix.fingerprint.generator import pick_impersonate
+
+    return pick_impersonate("chrome", prefer="chrome150")
+
+
 def load_sticky_fingerprint(email: str) -> Optional[dict]:
     """取这个号该用的指纹；没存过 / 到期 / 存坏了 → None（调用方生成新的）。
 

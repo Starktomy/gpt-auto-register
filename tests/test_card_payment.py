@@ -143,7 +143,7 @@ def no_sentinel(monkeypatch):
     minted = []
     monkeypatch.setattr(
         card_payment, "_mint_checkout_sentinel",
-        lambda session, device_id: minted.append(1) or "sentinel-token",
+        lambda session, device_id, ua=None, **_: minted.append(1) or "sentinel-token",
     )
     return minted
 
@@ -759,3 +759,35 @@ def test_checkout_status_for_account(clean_db, monkeypatch):
     assert state["ok"] is True
     assert state["status"] == "complete"
     assert session.closed
+
+def test_card_pay_follows_account_sticky_identity(clean_db, monkeypatch):
+    """卡支付走账号身份:for_account 把粘住的指纹(impersonate+UA 成对)传给
+    低层 pay_with_card —— Safari 号支付也是 Safari,不再是全员 Chrome146。"""
+    import time
+    import regix.services.card_payment as cp
+    from regix.services.fingerprint_ops import save_sticky_fingerprint
+
+    clean_db.save_registered({
+        "email": "safari-pay@example.com", "access_token": "at",
+        "extra": {"proxy": "socks5h://x@p:1"},
+    })
+    save_sticky_fingerprint("safari-pay@example.com", {
+        "impersonate": "safari17_0", "lang": "en-US",
+        "timezone": "America/Denver", "user_agent": "UA-Safari-17",
+    })
+
+    captured: dict = {}
+
+    def fake_pay(token, **kwargs):
+        captured.update(kwargs)
+        return {"status": "succeeded"}
+
+    monkeypatch.setattr(cp, "pay_with_card", fake_pay)
+    cp.pay_with_card_for_account(
+        "safari-pay@example.com",
+        card={"number": "4242424242424242", "exp_month": 12, "exp_year": 2030, "cvc": 123},
+        billing={"name": "H", "line1": "1 St", "city": "NYC", "postal_code": "10001"},
+        auto_proxy=False, poll=False,
+    )
+    assert captured["impersonate"] == "safari17_0"
+    assert captured["user_agent"] == "UA-Safari-17"

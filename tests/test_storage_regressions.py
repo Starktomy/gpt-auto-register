@@ -130,7 +130,7 @@ def test_run_exports_persists_rotated_refresh_token(clean_db, monkeypatch):
     monkeypatch.setattr(
         token_ops_module,
         "refresh_codex_token",
-        lambda rt, timeout=30, proxy="": {
+        lambda rt, timeout=30, proxy="", impersonate="": {
             "access_token": "codex-at-1",
             "refresh_token": "rt-1",
             "id_token": "id-1",

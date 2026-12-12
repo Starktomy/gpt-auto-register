@@ -250,7 +250,7 @@ def test_card_pay_uses_generated_proxy_when_account_mismatches(clean_db, monkeyp
         "http://cand1": _check_result(ok=False),
         "http://cand2": _check_result(country="US"),
     })
-    monkeypatch.setattr(card_payment, "_mint_checkout_sentinel", lambda s, d: "sentinel")
+    monkeypatch.setattr(card_payment, "_mint_checkout_sentinel", lambda s, d, ua=None: "sentinel")
 
     result = pay_with_card_for_account(
         "gen@example.com",
@@ -287,7 +287,7 @@ def test_card_pay_status_reuses_registered_payment_proxy(clean_db, monkeypatch):
         "socks5://acct": _check_result(country="DE"),
         "http://cand2": _check_result(country="US"),
     })
-    monkeypatch.setattr(card_payment, "_mint_checkout_sentinel", lambda s, d: "sentinel")
+    monkeypatch.setattr(card_payment, "_mint_checkout_sentinel", lambda s, d, ua=None: "sentinel")
 
     pay_with_card_for_account(
         "gen@example.com",
@@ -350,7 +350,7 @@ def test_card_pay_auto_proxy_off_keeps_account_proxy(clean_db, monkeypatch):
 
     monkeypatch.setattr(card_payment, "create_http_session", fake_session)
     _patch_check(monkeypatch, {})  # 任何检测都不会被调用
-    monkeypatch.setattr(card_payment, "_mint_checkout_sentinel", lambda s, d: "sentinel")
+    monkeypatch.setattr(card_payment, "_mint_checkout_sentinel", lambda s, d, ua=None: "sentinel")
 
     calls = []
     monkeypatch.setattr(

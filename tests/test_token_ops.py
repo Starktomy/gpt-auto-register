@@ -14,7 +14,7 @@ import pytest
 
 
 def _fresh(rt_to_new):
-    def fake(rt, *, timeout=30, proxy=""):
+    def fake(rt, *, timeout=30, proxy="", impersonate=""):
         return {
             "access_token": f"codex-at-{rt}",
             "refresh_token": rt_to_new[rt],
@@ -71,9 +71,31 @@ def test_refresh_and_store_requires_refresh_token(monkeypatch, clean_db):
 def test_refresh_and_store_propagates_refresh_failure(monkeypatch, clean_db):
     import regix.services.token_ops as token_ops_module
 
-    def boom(rt, *, timeout=30, proxy=""):
+    def boom(rt, *, timeout=30, proxy="", impersonate=""):
         raise RuntimeError("refresh_token_invalidated")
 
     monkeypatch.setattr(token_ops_module, "refresh_codex_token", boom)
     with pytest.raises(RuntimeError, match="refresh_token_invalidated"):
         token_ops_module.refresh_and_store_tokens("ops@example.com", "rt-dead")
+
+def test_refresh_uses_account_sticky_fingerprint(clean_db, monkeypatch):
+    """token 刷新走账号身份:refresh_codex_token 收到这个号粘住的指纹。"""
+    import time
+    import regix.services.token_ops as token_ops
+    from regix.services.fingerprint_ops import save_sticky_fingerprint
+
+    clean_db.save_registered({"email": "fp@example.com", "refresh_token": "rt-1"})
+    save_sticky_fingerprint("fp@example.com", {
+        "impersonate": "safari17_0", "lang": "en-US", "timezone": "America/Denver",
+        "user_agent": "UA-Safari",
+    })
+
+    captured: dict = {}
+
+    def fake(rt, *, timeout=30, proxy="", impersonate=""):
+        captured["impersonate"] = impersonate
+        return {"access_token": "at-new", "refresh_token": "rt-new", "id_token": "id"}
+
+    monkeypatch.setattr(token_ops, "refresh_codex_token", fake)
+    token_ops.refresh_and_store_tokens("fp@example.com", "rt-1")
+    assert captured["impersonate"] == "safari17_0"

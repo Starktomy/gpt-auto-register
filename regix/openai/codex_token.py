@@ -45,6 +45,7 @@ def refresh_codex_token(
     *,
     timeout: int = DEFAULT_TIMEOUT,
     proxy: str = "",
+    impersonate: str = "",
 ) -> dict[str, Any]:
     """Exchange a refresh token for a fresh Codex access token.
 
@@ -73,7 +74,9 @@ def refresh_codex_token(
         "data": body,
         "verify": False,
         "timeout": timeout,
-        "impersonate": pick_impersonate("chrome", prefer="chrome110"),
+        # token 刷新也走账号身份:有指纹用指纹(Safari 号刷新还是 Safari),
+        # 没有回退 chrome150 —— 不再写死 chrome110(2023 年的化石版本)。
+        "impersonate": impersonate or pick_impersonate("chrome", prefer="chrome150"),
     }
     if proxy:
         kwargs["proxies"] = {"https": proxy, "http": proxy}

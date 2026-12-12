@@ -588,7 +588,7 @@ def test_resolve_falls_back_to_codex_when_session_at_expired(monkeypatch, clean_
     monkeypatch.setattr(cl, "_try_refresh_via_session_token", _fake_session_refresh)
     monkeypatch.setattr(
         token_ops_module, "refresh_codex_token",
-        lambda rt, timeout=30, proxy="": {
+        lambda rt, timeout=30, proxy="", impersonate="": {
             "access_token": "codex-at", "refresh_token": "rt-new", "id_token": "id",
         },
     )
@@ -608,7 +608,7 @@ def test_resolve_falls_back_to_codex_when_no_session(monkeypatch, clean_db):
     })
     monkeypatch.setattr(
         token_ops_module, "refresh_codex_token",
-        lambda rt, timeout=30, proxy="": {"access_token": "codex-at", "refresh_token": "rt-new"},
+        lambda rt, timeout=30, proxy="", impersonate="": {"access_token": "codex-at", "refresh_token": "rt-new"},
     )
     token, source = resolve_checkout_token(clean_db.get_registered("nosess@example.com"))
     assert (token, source) == ("codex-at", "codex_refresh")
@@ -628,7 +628,7 @@ def test_resolve_reports_codex_refresh_failed_with_stored_token(monkeypatch, cle
     monkeypatch.setattr(cl, "_try_refresh_via_session_token", lambda *a, **kw: None)
     monkeypatch.setattr(
         token_ops_module, "refresh_codex_token",
-        lambda rt, timeout=30, proxy="": (_ for _ in ()).throw(RuntimeError("invalidated")),
+        lambda rt, timeout=30, proxy="", impersonate="": (_ for _ in ()).throw(RuntimeError("invalidated")),
     )
     token, source = resolve_checkout_token(clean_db.get_registered("dead@example.com"))
     assert (token, source) == ("stored-at", "codex_refresh_failed")

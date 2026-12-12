@@ -52,7 +52,13 @@ def refresh_and_store_tokens(
     if not rt:
         raise RuntimeError("缺少 refresh_token，无法刷新 Codex token")
 
-    fresh = refresh_codex_token(rt, timeout=timeout, proxy=proxy or "")
+    # 刷新走账号身份(token 是这个号的,指纹也该是这个号的)。
+    from regix.services.fingerprint_ops import sticky_impersonate
+
+    fresh = refresh_codex_token(
+        rt, timeout=timeout, proxy=proxy or "",
+        impersonate=sticky_impersonate(email),
+    )
 
     new_at = str(fresh.get("access_token") or "").strip()
     if not new_at:

@@ -15,7 +15,7 @@
   2. SUB2API：直接 POST /api/v1/admin/accounts
      x-api-key 鉴权（无登录流程）
 
-全部用 curl_cffi impersonate="chrome110" 模拟浏览器 TLS 指纹，绕过 CF Bot 拦截。
+全部用 curl_cffi 统一指纹表(pick_impersonate)模拟浏览器 TLS 指纹，绕过 CF Bot 拦截。
 """
 from __future__ import annotations
 
@@ -315,7 +315,7 @@ def export_to_cpa(cred: dict, cfg: dict, *,
                 proxies=None,
                 verify=False,
                 timeout=timeout,
-                impersonate=pick_impersonate("chrome", prefer="chrome110"),
+                impersonate=pick_impersonate("chrome", prefer="chrome150"),
             )
             # 详细日志：HTTP 状态 + 响应体
             try:
@@ -476,7 +476,7 @@ def export_to_sub2api(cred: dict, cfg: dict, *,
                 proxies=None,
                 verify=False,
                 timeout=timeout,
-                impersonate=pick_impersonate("chrome", prefer="chrome110"),
+                impersonate=pick_impersonate("chrome", prefer="chrome150"),
             )
             if resp.status_code in (200, 201):
                 new_id = ""
@@ -544,7 +544,7 @@ def test_cpa(cfg: dict) -> dict:
         proxies=None,
         verify=False,
         timeout=timeout,
-        impersonate=pick_impersonate("chrome", prefer="chrome110"),
+        impersonate=pick_impersonate("chrome", prefer="chrome150"),
     )
     if resp.status_code in (200, 201, 204):
         return {"ok": True, "message": f"CPA 连通正常 + 密钥有效 (HTTP {resp.status_code})"}
@@ -584,7 +584,7 @@ def test_sub2api(cfg: dict) -> dict:
         proxies=None,
         verify=False,
         timeout=timeout,
-        impersonate=pick_impersonate("chrome", prefer="chrome110"),
+        impersonate=pick_impersonate("chrome", prefer="chrome150"),
     )
     if resp.status_code in (200, 201):
         return {"ok": True, "message": f"SUB2API 连通正常 (HTTP {resp.status_code})"}

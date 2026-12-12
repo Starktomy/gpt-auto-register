@@ -229,3 +229,21 @@ def test_relogin_keeps_sticky_fingerprint_and_counts_uses(monkeypatch, clean_db,
     # 沿用成功 → 指纹不变、只记一次使用（不重置 TTL 计时）
     assert wrapper["fingerprint"]["impersonate"] == stored["impersonate"]
     assert wrapper["uses"] == 1
+
+def test_sticky_impersonate_uses_account_fp_or_falls_back(clean_db):
+    """对既有账号的任何操作都走 sticky_impersonate:有指纹沿用,没有回退 chrome150。"""
+    import time
+    from regix.services.fingerprint_ops import sticky_impersonate
+
+    clean_db.save_registered({"email": "safari@example.com", "access_token": "x"})
+    clean_db.set_registered_fingerprint("safari@example.com", {
+        "fingerprint": {"impersonate": "safari17_0", "lang": "en-US"},
+        "rotated_at": time.time(), "uses": 0,
+    })
+    assert sticky_impersonate("safari@example.com") == "safari17_0"
+
+    clean_db.save_registered({"email": "nofp@example.com", "access_token": "x"})
+    fallback = sticky_impersonate("nofp@example.com")
+    assert fallback == "chrome150"  # 2026 活版本,不再是 chrome110 化石
+
+    assert sticky_impersonate("") == "chrome150"

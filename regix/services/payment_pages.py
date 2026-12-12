@@ -39,7 +39,7 @@ from regix.services.payment import (
     build_stripe_init_body,
     stripe_init_headers,
 )
-from regix.services.card_payment import CardPaymentError, STRIPE_HEADERS, deep_find
+from regix.services.card_payment import CARD_UA, CardPaymentError, STRIPE_HEADERS, deep_find
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +164,7 @@ def confirm_payment_page(
     rv_timestamp: str,
     init_checksum: str,
     locale: str = "en",
+    ua: str = CARD_UA,
     consent_terms_required: bool = False,
     timeout: float = 60.0,
 ) -> dict[str, Any]:
@@ -197,7 +198,12 @@ def confirm_payment_page(
         body["consent[terms_of_service]"] = "accepted"
 
     url = f"{POLL_URL_BASE}{quote(cs_id, safe='')}/confirm"
-    response = session.post(url, headers=STRIPE_HEADERS, data=urlencode(body), timeout=timeout)
+    # UA 跟账号身份走(由调用方传入),别让同一 session 上 Stripe 腿的 UA
+    # 和 TLS 对不上。
+    response = session.post(
+        url, headers={**STRIPE_HEADERS, "User-Agent": ua},
+        data=urlencode(body), timeout=timeout,
+    )
     status = int(getattr(response, "status_code", 0) or 0)
     try:
         payload = response.json()

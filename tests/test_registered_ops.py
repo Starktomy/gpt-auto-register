@@ -290,7 +290,7 @@ def test_resolve_checkout_token_persists_rotated_refresh_token(monkeypatch, clea
     monkeypatch.setattr(
         token_ops_module,
         "refresh_codex_token",
-        lambda rt, timeout=30, proxy="": {
+        lambda rt, timeout=30, proxy="", impersonate="": {
             "access_token": "codex-at",
             "refresh_token": "rt-1",
             "id_token": "id-1",

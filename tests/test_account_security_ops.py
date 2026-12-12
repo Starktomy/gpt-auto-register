@@ -94,14 +94,14 @@ def test_relogin_fast_paths_and_plan_check_auto_relogin(monkeypatch, clean_db):
     monkeypatch.setattr(
         token_ops_module,
         "refresh_codex_token",
-        lambda rt, timeout=30, proxy="": {
+        lambda rt, timeout=30, proxy="", impersonate="": {
             "access_token": "fresh-at",
             "refresh_token": "rt-new",
             "id_token": "id-new",
         },
     )
 
-    def _fake_check_account_plan(token, proxy_url="", device_id=""):
+    def _fake_check_account_plan(token, proxy_url="", device_id="", **_kwargs):
         if token == "expired-at":
             raise pc.PlanCheckError("access_token_unauthorized", http_status=401)
         return pc.AccountPlanResult(
@@ -931,7 +931,7 @@ def test_cpa_and_sub2api_json_export_and_api(monkeypatch, clean_db):
         "exp": 1900000000,
     })
 
-    def fake_refresh(rt, *, timeout=30, proxy=""):
+    def fake_refresh(rt, *, timeout=30, proxy="", impersonate=""):
         # 轮换是幂等的：rt-1 和 rt-1-new 都换回同一组（真实端点会一直往前滚）
         mapping = {
             "rt-1": (codex_at1, "rt-1-new", "id-1"),

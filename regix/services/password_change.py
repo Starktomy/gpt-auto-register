@@ -111,7 +111,13 @@ def _check_password_action(row: dict, proxy: str = "") -> str:
         from regix.http.client import create_http_session
         from regix.services.plan_check import token_claims
 
-        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome136"))
+        from regix.services.fingerprint_ops import sticky_impersonate
+
+        # 改密资格探测走账号身份:粘住的指纹,不再写死 chrome136。
+        session = create_http_session(
+            proxy=proxy or None,
+            impersonate=sticky_impersonate(str((row or {}).get("email") or "")),
+        )
         headers = {
             "Accept": "application/json",
             "Authorization": f"Bearer {at}",

@@ -56,8 +56,9 @@ def test_unified_table_covers_all_fingerprints_in_active_use():
     registered = {e["impersonate"] for e in FINGERPRINTS}
     in_use = {
         "safari18_0",   # create_http_session 默认
-        "chrome110",    # payment / codex_token / plan_check / two_factor
-        "chrome136",    # password_change
+        "chrome150",    # payment / codex_token / plan_check / two_factor / exporter
+        "chrome146",    # card_payment(对齐 CARD_UA)
+        "chrome136",    # 表成员
         "safari17_0", "safari15_5",  # auth_flow 兜底
     }
     assert in_use <= registered, f"散装指纹没归入统一表: {in_use - registered}"
@@ -74,13 +75,15 @@ def test_generate_fingerprint_never_emits_dead_primary_or_fallback():
 def test_pick_impersonate_keeps_historical_choice_while_alive():
     from regix.fingerprint.generator import pick_impersonate
 
-    assert pick_impersonate("chrome", prefer="chrome110") == "chrome110"
+    # chrome110(化石)已从表里除名 —— prefer 它等于「不在表」,落到家族第一条
     assert pick_impersonate("chrome", prefer="chrome136") == "chrome136"
+    assert pick_impersonate("chrome", prefer="chrome151") == "chrome151"
     assert pick_impersonate("mac_safari", prefer="safari18_0") == "safari18_0"
     # 首选不在表里（typo / 被删）→ 家族第一条活指纹
-    assert pick_impersonate("chrome", prefer="chrome999") == "chrome110"
+    assert pick_impersonate("chrome", prefer="chrome999") == "chrome136"
+    assert pick_impersonate("chrome", prefer="chrome110") == "chrome136"
     # 不给 prefer 也是家族第一条
-    assert pick_impersonate("chrome") == "chrome110"
+    assert pick_impersonate("chrome") == "chrome136"
 
 
 def test_pick_impersonate_falls_back_when_preferred_dies(monkeypatch):
@@ -88,10 +91,10 @@ def test_pick_impersonate_falls_back_when_preferred_dies(monkeypatch):
     import regix.fingerprint.generator as gen
 
     monkeypatch.setattr(
-        gen, "DEAD_IMPERSONATES", frozenset(gen.DEAD_IMPERSONATES | {"chrome110"})
+        gen, "DEAD_IMPERSONATES", frozenset(gen.DEAD_IMPERSONATES | {"chrome136"})
     )
-    picked = gen.pick_impersonate("chrome", prefer="chrome110")
-    assert picked == "chrome136"  # chrome 家族去掉 110 后的第一条
+    picked = gen.pick_impersonate("chrome", prefer="chrome136")
+    assert picked == "chrome146"  # chrome 家族去掉 136 后的第一条
     assert not gen.impersonate_is_dead(picked)
 
 
@@ -102,9 +105,12 @@ def test_pick_impersonate_falls_back_to_other_family_then_raises(monkeypatch):
     monkeypatch.setattr(
         gen,
         "DEAD_IMPERSONATES",
-        frozenset(gen.DEAD_IMPERSONATES | {"chrome110", "chrome136", "chrome146", "chrome150"}),
+        frozenset(
+            gen.DEAD_IMPERSONATES
+            | {"chrome136", "chrome146", "chrome150", "chrome151", "chrome152", "chrome154"}
+        ),
     )
-    picked = gen.pick_impersonate("chrome", prefer="chrome110")
+    picked = gen.pick_impersonate("chrome", prefer="chrome136")
     assert not gen.impersonate_is_dead(picked)
     assert picked in {e["impersonate"] for e in gen.FINGERPRINTS}
 
@@ -135,3 +141,23 @@ def test_create_http_session_accepts_alive_fingerprints(alive):
 def test_create_http_session_default_fingerprint_is_alive():
     assert not impersonate_is_dead("safari18_0")
     assert create_http_session() is not None
+
+def test_generate_fingerprint_skips_runtime_banned_family():
+    """运行期封禁整个家族后,generate_fingerprint 实时避开它 —— 不再依赖
+    模块加载时的家族快照(实网事故:firefox133 被封后快照过期,抽到 firefox
+    就 random.choice(空池) 崩)。"""
+    import regix.fingerprint.generator as gen
+
+    saved = set(gen._RUNTIME_BANS)
+    try:
+        # 把 firefox 家族全封(0.17.1 后家族 4 条:133/153/155/160)
+        gen._RUNTIME_BANS.update({"firefox133", "firefox153", "firefox155", "firefox160"})
+        picked = set()
+        for _ in range(60):
+            fp = gen.generate_fingerprint()
+            picked.add(fp["browser_type"])
+            assert fp.get("impersonate")  # 每份指纹都完整可用
+        assert "firefox" not in picked
+    finally:
+        gen._RUNTIME_BANS.clear()
+        gen._RUNTIME_BANS.update(saved)

@@ -295,6 +295,7 @@ def fetch_elements_session(
     mode: str = "subscription",
     timezone_name: str = "America/New_York",
     timeout: float = 20.0,
+    ua: str = CARD_UA,
 ) -> dict[str, Any]:
     """GET /v1/elements/sessions —— ctoken 的 attribution 需要它的 session/config id。
 
@@ -320,7 +321,7 @@ def fetch_elements_session(
         params["deferred_intent[setup_future_usage]"] = "off_session"
     response = session.get(
         f"{STRIPE_API}/elements/sessions", params=params,
-        headers=STRIPE_HEADERS, timeout=timeout,
+        headers={**STRIPE_HEADERS, "User-Agent": ua}, timeout=timeout,
     )
     try:
         payload = response.json()
@@ -365,6 +366,7 @@ def create_confirmation_token(
     build: str,
     time_on_page: int,
     session: Any,
+    ua: str = CARD_UA,
     setup_future_usage: str | None = "off_session",
     intent_mode: str = "subscription",
     timeout: float = 40.0,
@@ -421,7 +423,7 @@ def create_confirmation_token(
 
     response = session.post(
         f"{STRIPE_API}/confirmation_tokens", data=data,
-        headers=STRIPE_HEADERS, timeout=timeout,
+        headers={**STRIPE_HEADERS, "User-Agent": ua}, timeout=timeout,
     )
     try:
         payload = response.json()
@@ -450,14 +452,15 @@ def create_confirmation_token(
 
 
 def stripe_get_intent(
-    *, pk: str, client_secret: str, intent_type: str, session: Any, timeout: float = 30.0,
+    *, pk: str, client_secret: str, intent_type: str, session: Any,
+    timeout: float = 30.0, ua: str = CARD_UA,
 ) -> dict[str, Any]:
     intent_id = client_secret.split("_secret_", 1)[0]
     endpoint = "setup_intents" if intent_type == "setup_intent" or intent_id.startswith("seti_") else "payment_intents"
     response = session.get(
         f"{STRIPE_API}/{endpoint}/{intent_id}",
         params={"client_secret": client_secret, "key": pk},
-        headers=STRIPE_HEADERS, timeout=timeout,
+        headers={**STRIPE_HEADERS, "User-Agent": ua}, timeout=timeout,
     )
     try:
         payload = response.json()
@@ -480,6 +483,7 @@ def stripe_confirm(
     intent_type: str,
     session: Any,
     timeout: float = 60.0,
+    ua: str = CARD_UA,
 ) -> dict[str, Any]:
     """POST /v1/payment_intents/{pi}/confirm（浏览器形状，不带 Stripe-Version）。"""
     intent_id = client_secret.split("_secret_", 1)[0]
@@ -494,7 +498,7 @@ def stripe_confirm(
     }
     response = session.post(
         f"{STRIPE_API}/{endpoint}/{intent_id}/confirm",
-        data=data, headers=STRIPE_HEADERS, timeout=timeout,
+        data=data, headers={**STRIPE_HEADERS, "User-Agent": ua}, timeout=timeout,
     )
     try:
         payload = response.json()
@@ -505,6 +509,7 @@ def stripe_confirm(
         if error.get("code") in {"payment_intent_unexpected_state", "setup_intent_unexpected_state"}:
             return stripe_get_intent(
                 pk=pk, client_secret=client_secret, intent_type=intent_type, session=session,
+                ua=ua,
             )
         message = str(error.get("message") or f"Stripe HTTP {response.status_code}")
         decline = error.get("code", "").startswith("card_") or error.get("decline_code")
@@ -532,7 +537,7 @@ def card_checkout_headers(
     cookie_header: str = "",
     device_id: str = "",
     sentinel_token: str = "",
-    accept_language: str = "zh-CN,zh;q=0.9",
+    accept_language: str = "en-US,en;q=0.9",
 ) -> dict[str, str]:
     """custom checkout 的请求头：payment.checkout_headers + 抓包的 codex_webview 项。
 
@@ -710,10 +715,10 @@ def _resolve_intent_type(client_secret: str, confirmed: dict[str, Any]) -> str:
     )
 
 
-def _mint_checkout_sentinel(session: Any, device_id: str) -> str:
+def _mint_checkout_sentinel(session: Any, device_id: str, *, ua: str = CARD_UA) -> str:
     from regix.openai.sentinel import get_sentinel_token
 
-    token, _so = get_sentinel_token(session, device_id, flow="chatgpt_checkout", user_agent=CARD_UA)
+    token, _so = get_sentinel_token(session, device_id, flow="chatgpt_checkout", user_agent=ua)
     return token
 
 
@@ -725,6 +730,8 @@ def pay_with_card(
     cookie_header: str = "",
     device_id: str = "",
     proxy: str = "",
+    impersonate: str = "",
+    user_agent: str = "",
     plan: str = "team",
     country: str = "US",
     currency: str = "USD",
@@ -780,11 +787,18 @@ def pay_with_card(
     campaign = str(promo_campaign_id or "").strip()
     effective_proxy = str(proxy or "").strip()
     started = time.monotonic()
+    # UA 跟账号身份成对走(Safari 号就发 Safari UA);没传保持 CARD_UA。
+    eff_ua = str(user_agent or "").strip() or CARD_UA
 
     def _new_session() -> Any:
         if session_factory is not None:
             return session_factory()
-        return create_http_session(proxy=effective_proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+        # 会话走账号身份(Safari 号支付也是 Safari);没传则保持自洽的
+        # chrome146 TLS + Chrome/146 UA(2026-12-12 前是 110 TLS + 146 UA 矛盾体)。
+        return create_http_session(
+            proxy=effective_proxy or None,
+            impersonate=impersonate or pick_impersonate("chrome", prefer="chrome146"),
+        )
 
     # ⚠️ 整条链（ChatGPT checkout + Sentinel + Stripe 腿 + 状态轮询）共用
     #    **同一个 session**：同一代理 URL、同一个连接池 —— 支付流程中出口 IP
@@ -806,7 +820,7 @@ def pay_with_card(
         # checkout_sentinel_failed（见该函数）。
         try:
             headers["OpenAI-Sentinel-Token"] = _mint_checkout_sentinel(
-                session, headers["oai-device-id"]
+                session, headers["oai-device-id"], ua=eff_ua
             )
         except Exception as exc:  # noqa: BLE001
             log(f"[card-pay] Sentinel 铸造失败（继续；web AT 会吃 400）: {exc}")
@@ -891,7 +905,7 @@ def pay_with_card(
                    f"&processor_entity={processor_entity}&plan_type={plan_key}"
             )
             mids = mint_device_ids(
-                session, merchant_host="chatgpt.com", ua=CARD_UA,
+                session, merchant_host="chatgpt.com", ua=eff_ua,
             )
             salts = pp.fetch_build_salts(session)
             rv_timestamp = pp.compute_rv_timestamp(salts)
@@ -903,6 +917,7 @@ def pay_with_card(
                     elements = fetch_elements_session(
                         pk=pk, amount=due, currency=currency_value,
                         client_session_id=client_session_id, session=session,
+                        ua=eff_ua,
                     )
                 except CardPaymentError as exc:
                     log(f"[card-pay] elements/sessions 降级跳过: {exc.code}")
@@ -914,7 +929,7 @@ def pay_with_card(
                 amount=due or None,
                 device_ids=mids, elements_session=elements,
                 client_session_id=client_session_id, build=build,
-                time_on_page=24000, session=session,
+                time_on_page=24000, session=session, ua=eff_ua,
                 setup_future_usage=None if zero_amount else "off_session",
                 intent_mode="setup" if zero_amount else "subscription",
             )
@@ -925,6 +940,7 @@ def pay_with_card(
                 mids=mids,
                 rv_timestamp=rv_timestamp,
                 init_checksum=init_checksum,
+                ua=eff_ua,
                 consent_terms_required=consent_required,
                 timeout=60.0,
             )
@@ -1087,13 +1103,14 @@ def pay_with_card(
                     pk=pk, amount=amount, currency=currency_value,
                     client_session_id=client_session_id, session=session,
                     mode="setup" if zero_amount else "subscription",
+                    ua=eff_ua,
                 )
                 log(f"[card-pay] elements session={elements['session_id']}")
             except CardPaymentError as exc:
                 # elements/sessions 只喂 attribution；失败不阻断，ctoken 照发。
                 log(f"[card-pay] elements/sessions 降级跳过: {exc.code}")
         device_ids = mint_device_ids(
-            session, merchant_host="chatgpt.com", ua=CARD_UA,
+            session, merchant_host="chatgpt.com", ua=eff_ua,
         )
         build = fetch_stripe_build(session)
         ctoken, card_preview = create_confirmation_token(
@@ -1107,13 +1124,13 @@ def pay_with_card(
             amount=amount,
             device_ids=device_ids, elements_session=elements,
             client_session_id=client_session_id, build=build,
-            time_on_page=time_on_page, session=session,
+            time_on_page=time_on_page, session=session, ua=eff_ua,
             setup_future_usage=None if zero_amount else "off_session",
             intent_mode="setup" if zero_amount else "subscription",
         )
 
         # ── 3. ChatGPT confirm：带 Sentinel；401/403 重铸一次再试 ──
-        sentinel_token = _mint_checkout_sentinel(session, device_id or str(uuid4()))
+        sentinel_token = _mint_checkout_sentinel(session, device_id or str(uuid4()), ua=eff_ua)
         confirm_body = {
             "checkout_session_id": checkout_id,
             "confirm_token": ctoken,
@@ -1134,7 +1151,7 @@ def pay_with_card(
                 raise
             log("[card-pay] confirm 401/403，重铸 Sentinel 再试一次")
             sentinel_token = _mint_checkout_sentinel(
-                session, device_id or str(uuid4()),
+                session, device_id or str(uuid4()), ua=eff_ua,
             )
             confirm_headers = card_checkout_headers(
                 token, cookie_header=cookie_header, device_id=device_id,
@@ -1195,7 +1212,7 @@ def pay_with_card(
                    f"&processor_entity={processor_entity}&plan_type={plan_key}"
             ),
             client_session_id=client_session_id, intent_type=intent_type,
-            session=session,
+            session=session, ua=eff_ua,
         )
         intent_status = str(intent.get("status") or "")
         next_action = intent.get("next_action") or {}
@@ -1372,6 +1389,14 @@ def pay_with_card_for_account(
 
     billing_email = str(billing.get("email") or "").strip() or normalized
 
+    # 卡支付走账号身份(2026-12-12):会话指纹 + 全链路 UA 都用这个号粘住的
+    # 那套;没有指纹保持自洽的 chrome146 + CARD_UA。
+    from regix.services.fingerprint_ops import load_sticky_fingerprint
+
+    account_fp = load_sticky_fingerprint(normalized) or {}
+    account_impersonate = str(account_fp.get("impersonate") or "")
+    account_ua = str(account_fp.get("user_agent") or "")
+
     def _attempt(target_row: dict) -> dict[str, Any]:
         token, token_source = resolve_checkout_token(target_row, proxy=effective_proxy)
         if not token:
@@ -1391,6 +1416,8 @@ def pay_with_card_for_account(
                 cookie_header=str(target_row.get("cookie_header") or ""),
                 device_id=str(target_row.get("device_id") or ""),
                 proxy=effective_proxy,
+                impersonate=account_impersonate,
+                user_agent=account_ua,
                 plan=plan,
                 country=effective_country,
                 currency=currency or "USD",
@@ -1490,7 +1517,13 @@ def checkout_status_for_account(
 
     session = None
     try:
-        session = create_http_session(proxy=effective_proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+        # 回查轮询也走账号身份:这个号粘住的指纹(checkout 是它的)。
+        from regix.services.fingerprint_ops import sticky_impersonate
+
+        session = create_http_session(
+            proxy=effective_proxy or None,
+            impersonate=sticky_impersonate(str(row.get("email") or "")),
+        )
         headers = card_checkout_headers(
             token,
             cookie_header=str(row.get("cookie_header") or ""),

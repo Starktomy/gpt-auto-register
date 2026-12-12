@@ -189,7 +189,7 @@ def fetch_jinmo_price_reference(
 
     session = None
     try:
-        session = create_http_session(proxy=None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+        session = create_http_session(proxy=None, impersonate=pick_impersonate("chrome", prefer="chrome150"))
         url = (
             f"{_JINMO_PRICE_REF_URL}?seats={max(1, int(seats or 1))}"
             f"&plan={quote(plan_key, safe='')}"
@@ -683,7 +683,7 @@ def checkout_headers(
     *,
     cookie_header: str = "",
     device_id: str = "",
-    accept_language: str = "zh-CN,zh;q=0.9",
+    accept_language: str = "en-US,en;q=0.9",
 ) -> dict[str, str]:
     """Headers for the chatgpt.com checkout call."""
     token = normalize_access_token(access_token)
@@ -692,7 +692,7 @@ def checkout_headers(
         "accept": "application/json",
         "content-type": "application/json",
         "authorization": f"Bearer {token}",
-        "accept-language": accept_language or "zh-CN,zh;q=0.9",
+        "accept-language": accept_language or "en-US,en;q=0.9",
         "oai-device-id": str(device_id or uuid4()),
         "origin": "https://chatgpt.com",
         "referer": "https://chatgpt.com/",
@@ -782,7 +782,7 @@ def detect_exit_country(proxy: str = "", timeout_seconds: float = 8.0) -> str:
     country = ""
     session = None
     try:
-        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome150"))
         response = session.get(_EXIT_COUNTRY_URL, timeout=timeout_seconds)
         if 200 <= int(response.status_code) < 300:
             payload = json.loads(bytes(response.content or b"").decode("utf-8", "ignore"))
@@ -884,6 +884,7 @@ def generate_payment_link(
     cookie_header: str = "",
     device_id: str = "",
     proxy: str = "",
+    impersonate: str = "",
     plan: str = "plus",
     profile: str = "",
     country: str = "",
@@ -928,7 +929,12 @@ def generate_payment_link(
         session = (
             session_factory()
             if session_factory is not None
-            else create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+            else create_http_session(
+                # checkout 是对既有账号的操作:走账号粘住的指纹
+                # (Safari 号支付也是 Safari),没有回退 chrome150。
+                proxy=proxy or None,
+                impersonate=impersonate or pick_impersonate("chrome", prefer="chrome150"),
+            )
         )
         try:
             headers = checkout_headers(
@@ -1075,6 +1081,7 @@ def generate_short_payment_link(
     cookie_header: str = "",
     device_id: str = "",
     proxy: str = "",
+    impersonate: str = "",
     plan: str = "team",
     profile: str = "",
     country: str = "",
@@ -1129,7 +1136,12 @@ def generate_short_payment_link(
         session = (
             session_factory()
             if session_factory is not None
-            else create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+            else create_http_session(
+                # checkout 是对既有账号的操作:走账号粘住的指纹
+                # (Safari 号支付也是 Safari),没有回退 chrome150。
+                proxy=proxy or None,
+                impersonate=impersonate or pick_impersonate("chrome", prefer="chrome150"),
+            )
         )
         headers = card_checkout_headers(token, cookie_header=cookie_header, device_id=device_id)
         # Sentinel 是 checkout 的真闸门（2026-12-07 实测：web session AT 不带
@@ -1371,6 +1383,10 @@ def generate_payment_link_for_account(
 
     def _attempt(target_row: dict) -> PaymentLink:
         token, token_source = resolve_checkout_token(target_row, proxy=effective_proxy)
+        # checkout 会话走这个号粘住的指纹(身份一致性,2026-12-12 审计)
+        from regix.services.fingerprint_ops import sticky_impersonate
+
+        account_impersonate = sticky_impersonate(normalized)
         if not token:
             raise PaymentLinkError("access_token_missing")
         try:
@@ -1380,6 +1396,7 @@ def generate_payment_link_for_account(
                     cookie_header=str(target_row.get("cookie_header") or ""),
                     device_id=str(target_row.get("device_id") or ""),
                     proxy=effective_proxy,
+                    impersonate=account_impersonate,
                     plan=plan,
                     profile=profile,
                     country=country,
@@ -1398,6 +1415,7 @@ def generate_payment_link_for_account(
                     cookie_header=str(target_row.get("cookie_header") or ""),
                     device_id=str(target_row.get("device_id") or ""),
                     proxy=effective_proxy,
+                    impersonate=account_impersonate,
                     plan=plan,
                     profile=profile,
                     country=country,

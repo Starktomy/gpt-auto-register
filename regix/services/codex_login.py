@@ -310,10 +310,15 @@ def _try_refresh_via_session_token(
         return None
     session = None
     try:
-        from regix.fingerprint.generator import pick_impersonate
+        # 会话探测也走账号身份:粘住的指纹(Safari 号还是 Safari),TLS 和 UA
+        # 由 impersonate 一致地定 —— 以前 TLS chrome110 + 手写 Chrome/136 UA
+        # 自相矛盾,是真 bug。
         from regix.http.client import create_http_session
+        from regix.services.fingerprint_ops import sticky_impersonate
 
-        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+        session = create_http_session(
+            proxy=proxy or None, impersonate=sticky_impersonate(email)
+        )
         session.cookies.set("__Secure-next-auth.session-token", st, domain=".chatgpt.com")
         device_id = str(row.get("device_id") or "").strip()
         if device_id:
@@ -323,10 +328,6 @@ def _try_refresh_via_session_token(
             headers={
                 "Accept": "application/json",
                 "Referer": "https://chatgpt.com/",
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-                ),
             },
             timeout=20,
         )
@@ -346,6 +347,12 @@ def _try_refresh_via_session_token(
         except Exception:
             pass
         compact_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        # ⚠️ /api/auth/session 回 200 ≠ session 活着：实测过它吐出一个月前签发、
+        #    exp 已过的 AT。过期就**不写库、报失败**，让 relogin 落到完整登录 ——
+        #    以前这里不看 exp 直接写库并返回 ok:true，401 号「重登成功」后复查仍 401。
+        if _jwt_expired(new_at):
+            logger.info("[relogin] %s session 换出的 AT 已过期（session 实际已死）", email)
+            return None
         db.update_registered_session(
             email,
             access_token=new_at,

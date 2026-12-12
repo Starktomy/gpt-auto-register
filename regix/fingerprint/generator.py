@@ -42,6 +42,8 @@ DEAD_IMPERSONATES: frozenset[str] = frozenset({
     "firefox135",
     "firefox144",
     "firefox147",
+    # 2026-12-12 curl_cffi 0.17.1 实测:7 个出口全 403(同代 153/155/160 活)。
+    "firefox154",
 })
 
 # 运行期封禁（fingerprint_bans 表同步进来）：warmup 撞 403 自动累积，阈值到了
@@ -123,6 +125,8 @@ _FINGERPRINTS: list[dict] = [
      "webkit_ver": "605.1.15", "os_versions": ["10_15_7"]},
     {"browser_type": "mac_safari", "impersonate": "safari2601", "ver": "26.0.1",
      "webkit_ver": "605.1.15", "os_versions": ["10_15_7"]},   # macOS Tahoe
+    {"browser_type": "mac_safari", "impersonate": "safari270", "ver": "27.0",
+     "webkit_ver": "605.1.15", "os_versions": ["10_15_7"]},   # 0.17.1 实测 3/3
     # ── iOS Safari ──
     # ⚠️ curl_cffi 命名规则是「无下划线的版本号」：safari18_4_ios 不存在，正确
     #    写法是 safari184_ios。写错的话 curl_cffi 直接抛 not supported，整轮全废。
@@ -131,9 +135,14 @@ _FINGERPRINTS: list[dict] = [
      "webkit_ver": "605.1.15", "os_versions": ["18_0", "18_1", "18_1_1"]},
     {"browser_type": "ios_safari", "impersonate": "safari184_ios", "ver": "18.4",
      "webkit_ver": "605.1.15", "os_versions": ["18_4", "18_4_1"]},
+    # safari270 / safari270_ios:curl_cffi 0.17.1,2026-12-12 实测 3/3。
+    # iOS 27 的 OS 版本池保守只列 .0/.1 —— 宁少勿错,错了 UA 反而离群。
+    {"browser_type": "ios_safari", "impersonate": "safari270_ios", "ver": "27.0",
+     "webkit_ver": "605.1.15", "os_versions": ["27_0", "27_1"]},
     # ── Chrome (Windows) ──
-    {"browser_type": "chrome", "impersonate": "chrome110", "ver": "110.0.0.0",
-     "sec_ch_ua": '"Chromium";v="110", "Not A(Brand";v="24", "Google Chrome";v="110"'},
+    # chrome110 已除名(2023 年化石,真实用户几乎不存在;curl_cffi 0.17.1 带
+    # 了 142-154 新版本,2026-12-12 多出口实测 3/3 全过)。145 实测 7 出口 1 次
+    # 403(边际),不进表 —— 136-154 之间覆盖已够密。
     {"browser_type": "chrome", "impersonate": "chrome136", "ver": "136.0.0.0",
      "sec_ch_ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"'},
     {"browser_type": "chrome", "impersonate": "chrome146", "ver": "146.0.0.0",
@@ -142,13 +151,28 @@ _FINGERPRINTS: list[dict] = [
     {"browser_type": "chrome", "impersonate": "chrome150", "ver": "150.0.0.0",
      "sec_ch_ua": '"Not;A=Brand";v="8", "Chromium";v="150", "Google Chrome";v="150"',
      "sec_ch_ua_full_version_list": '"Not;A=Brand";v="8.0.0.0", "Chromium";v="150.0.0.0", "Google Chrome";v="150.0.0.0"'},
+    # 以下三条来自 curl_cffi 0.17.1(2026-12-12 实测入表)。
+    {"browser_type": "chrome", "impersonate": "chrome151", "ver": "151.0.0.0",
+     "sec_ch_ua": '"Chromium";v="151", "Not;A=Brand";v="8", "Google Chrome";v="151"',
+     "sec_ch_ua_full_version_list": '"Chromium";v="151.0.0.0", "Not;A=Brand";v="8.0.0.0", "Google Chrome";v="151.0.0.0"'},
+    {"browser_type": "chrome", "impersonate": "chrome152", "ver": "152.0.0.0",
+     "sec_ch_ua": '"Chromium";v="152", "Not;A=Brand";v="8", "Google Chrome";v="152"',
+     "sec_ch_ua_full_version_list": '"Chromium";v="152.0.0.0", "Not;A=Brand";v="8.0.0.0", "Google Chrome";v="152.0.0.0"'},
+    {"browser_type": "chrome", "impersonate": "chrome154", "ver": "154.0.0.0",
+     "sec_ch_ua": '"Chromium";v="154", "Not;A=Brand";v="8", "Google Chrome";v="154"',
+     "sec_ch_ua_full_version_list": '"Chromium";v="154.0.0.0", "Not;A=Brand";v="8.0.0.0", "Google Chrome";v="154.0.0.0"'},
     # ── Firefox (Windows) ──
-    # 2026-12-07 实测后 firefox 家族仅剩这一条活（135/144/147 全灭、curl_cffi
-    # 泛型 firefox 也是 147 的死 TLS）。单条意味着家族内无候选可换 —— 403 时
-    # _rotate 返回 False，warmup 重试退回「同指纹换出口」路径（见 protocol.py）。
-    # curl_cffi 出了新版本先实测（多出口看 oai-did）再往这里加第二条。
+    # 2026-12-07 时家族只剩 133 独苗（135/144/147 全灭）;curl_cffi 0.17.1 带了
+    # 153-160 新版本,2026-12-12 多出口实测:153/155/160 全活(154 全 403 进黑名单)。
+    # 家族重新有候选可换,单条时期的「同指纹换出口」兜底不再是常态。
     {"browser_type": "firefox", "impersonate": "firefox133", "ver": "133.0"},
+    {"browser_type": "firefox", "impersonate": "firefox153", "ver": "153.0"},
+    {"browser_type": "firefox", "impersonate": "firefox155", "ver": "155.0"},
+    {"browser_type": "firefox", "impersonate": "firefox160", "ver": "160.0"},
 ]
+
+# curl_cffi 0.17.1 新增的 mac chrome(151/152_macos)不进表:本表 Chrome 专指
+# Windows 形态(_gen_chrome 造 Win UA),Apple 身份由 mac_safari 家族覆盖。
 
 # ── 源头闸口：整表过黑名单，之后主指纹与 fallback 都只从 FINGERPRINTS 出 ──
 FINGERPRINTS: list[dict] = [e for e in _FINGERPRINTS if not impersonate_is_dead(e["impersonate"])]
@@ -693,7 +717,18 @@ def generate_fingerprint(rng: random.Random | None = None, country_code: str = "
         device_pixel_ratio: float — window.devicePixelRatio
     """
     r = rng or random
-    browser_type = r.choices(_BROWSER_TYPES, weights=_WEIGHTS, k=1)[0]
+    # 家族在调用时实时算(2026-12-12 修复):_BROWSER_TYPES 是模块加载时的
+    # 快照 —— firefox133 运行期被封后快照过期,抽到 firefox 就
+    # random.choice(空池) 崩,注册链直接炸(实网 2 个号这么失败的)。
+    alive = [(t, w) for t, w in _BROWSER_WEIGHTS if _family(t)]
+    if not alive:
+        raise RuntimeError(
+            "没有活的浏览器指纹家族 —— 全部被拉黑,"
+            "请更新 regix/fingerprint/generator.py 的版本表"
+        )
+    browser_type = r.choices(
+        [t for t, _ in alive], weights=[w for _, w in alive], k=1
+    )[0]
     fp = _GENERATORS[browser_type](r)
 
     # IP 地理联动：按国家码选择时区/语言

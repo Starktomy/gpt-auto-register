@@ -388,8 +388,13 @@ def _server_mfa_enabled(row: dict, proxy: str = "") -> bool:
     session = None
     try:
         from regix.http.client import create_http_session
+        from regix.services.fingerprint_ops import sticky_impersonate
 
-        session = create_http_session(proxy=proxy or None, impersonate=pick_impersonate("chrome", prefer="chrome110"))
+        # MFA 探测走账号身份:这个号粘住的指纹,不再写死 chrome110。
+        session = create_http_session(
+            proxy=proxy or None,
+            impersonate=sticky_impersonate(str((row or {}).get("email") or "")),
+        )
         response = session.get(
             "https://chatgpt.com/backend-api/accounts/mfa_info",
             headers={
