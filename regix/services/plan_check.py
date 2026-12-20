@@ -507,6 +507,100 @@ def _looks_deactivated(body: bytes | str) -> bool:
     return any(marker in lowered for marker in _DEACTIVATED_MARKERS)
 
 
+def _is_proxy_failure(exc: Exception) -> bool:
+    """网络异常是不是「代理本身连不上」（和超时/HTTP 错误区分开）。
+
+    判据:curl 的代理错误码(5=SOCKS 协商失败, 97=SOCKS 连接建立失败),
+    或异常类型/消息带 proxy/socks。命中即出口死亡,没命中按普通网络
+    错误(可重试)处理。
+    """
+    code = getattr(exc, "code", None)
+    if code in (5, 7, 97):
+        return True
+    name = type(exc).__name__.lower()
+    text = str(exc or "").lower()
+    return "proxy" in name or "socks" in text or "proxy" in text
+
+
+def _proxy_exit_alive(proxy: str, *, timeout: float = 8.0) -> bool:
+    """候选出口的活性探针:经它打一发 chatgpt.com(连接层通了就算活)。"""
+    try:
+        probe = create_http_session(
+            proxy=proxy or None,
+            impersonate=pick_impersonate("chrome", prefer="chrome150"),
+        )
+        try:
+            resp = probe.get(
+                "https://chatgpt.com/robots.txt",
+                allow_redirects=False,
+                timeout=timeout,
+            )
+            return int(resp.status_code) < 500
+        finally:
+            probe.close()
+    except Exception:  # noqa: BLE001 - 探针失败=候选死
+        return False
+
+
+# 候选探针熔断(2026-12-17):供应商整体故障时探针 100% 失败 —— 逐次标死
+# 候选等于一次故障批量误杀整个池子(实网两次:12-16 / 12-17 各 108 个)。
+# 连续 _PROBE_FAIL_STREAK_MAX 次探针失败 → 判定「疑似供应商整体故障」,
+# 暂停置换且不再标死候选;冷却 _PROBE_COOLDOWN_SECONDS 后半开(放一个探路),
+# 探针成功即清零。
+_PROBE_FAIL_STREAK = 0
+_PROBE_FAIL_STREAK_MAX = 6
+_PROBE_LAST_AT = 0.0
+_PROBE_COOLDOWN_SECONDS = 600.0
+
+
+def _probe_breaker_open() -> bool:
+    """熔断是否生效(冷却后半开:清零放行)。"""
+    global _PROBE_FAIL_STREAK
+    if _PROBE_FAIL_STREAK < _PROBE_FAIL_STREAK_MAX:
+        return False
+    if time.time() - _PROBE_LAST_AT > _PROBE_COOLDOWN_SECONDS:
+        _PROBE_FAIL_STREAK = 0
+        return False
+    return True
+
+
+def _swap_dead_proxy(email: str, old_proxy: str) -> str:
+    """死出口置换:从池里挑≤3 个候选,探针验活,第一个活的绑给这个号。
+
+    死的(含候选)一律 mark_proxy_dead 停用,别让下一个号再踩 —— 但探针
+    连续失败达熔断阈值时按「供应商整体故障」处理:不置换、不标死候选。
+    池空 / 候选全死 / 熔断 → 返回空串(调用方按失败处理,不重试)。
+    """
+    global _PROBE_FAIL_STREAK, _PROBE_LAST_AT
+
+    from regix.storage import facade as db
+    from regix.storage.proxies import pick_proxy
+
+    for _ in range(3):
+        if _probe_breaker_open():
+            logger.warning(
+                "[plan_check] 候选探针连续失败 %d 次,疑似供应商整体故障 —— "
+                "暂停置换,不标死候选(冷却后重试)",
+                _PROBE_FAIL_STREAK,
+            )
+            return ""
+        candidate = pick_proxy()
+        if not candidate or candidate == old_proxy:
+            continue
+        _PROBE_LAST_AT = time.time()
+        if _proxy_exit_alive(candidate):
+            _PROBE_FAIL_STREAK = 0
+            db.update_registered_proxy(email, candidate)
+            db.mark_proxy_dead(old_proxy, "check: SOCKS 出口死亡,自动置换")
+            logger.info(
+                "[plan_check] %s 死出口自动置换 → %s", email, candidate.split("@")[-1][:24]
+            )
+            return candidate
+        _PROBE_FAIL_STREAK += 1
+        db.mark_proxy_dead(candidate, "check: 候选出口不活,弃用")
+    return ""
+
+
 def check_account_plan(
     access_token: str,
     *,
@@ -624,13 +718,24 @@ def check_account_plan(
             )
         except PlanCheckError as exc:
             last_error = exc
-        except Exception:
-            last_error = PlanCheckError(
-                "plan_request_failed",
-                retryable=True,
-                attempt_count=attempt,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-            )
+        except Exception as exc:  # noqa: BLE001 - 网络层异常统一归因
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if _is_proxy_failure(exc):
+                # 死出口（SOCKS 建不起连接 / 代理网关拒连）:不是号的问题,
+                # 重试同一代理无意义 → 不重试,交给上层换出口。
+                last_error = PlanCheckError(
+                    "proxy_unreachable",
+                    retryable=False,
+                    attempt_count=attempt,
+                    elapsed_ms=elapsed_ms,
+                )
+            else:
+                last_error = PlanCheckError(
+                    "plan_request_failed",
+                    retryable=True,
+                    attempt_count=attempt,
+                    elapsed_ms=elapsed_ms,
+                )
         finally:
             if session is not None:
                 try:
@@ -697,13 +802,27 @@ def result_to_check_dict(result: AccountPlanResult) -> dict:
     }
 
 
+# error_code → 给主人看的原因(2026-12-14:死代理曾伪装成"凭证失效/查询失败",
+# 套餐列必须展示真实原因,否则排障方向全错)
+_ERROR_LABELS = {
+    "proxy_unreachable": "代理不可用",
+    "plan_request_failed": "请求失败(网络)",
+    "plan_http_failed": "请求异常",
+    "plan_forbidden": "被拒绝(风控)",
+    "plan_response_invalid": "响应异常",
+    "plan_response_too_large": "响应超限",
+    "access_token_missing": "缺凭证",
+}
+
+
 def error_to_check_dict(error: PlanCheckError) -> dict:
     if error.code == "account_deactivated":
         status, label = "banned", "封号"
     elif error.code in {"access_token_unauthorized", "access_token_expired"}:
         status, label = "token_invalid", "凭证失效"
     else:
-        status, label = "error", "查询失败"
+        status = "error"
+        label = _ERROR_LABELS.get(error.code, "查询失败")
     return {
         "status": status,
         "label": label,
@@ -779,6 +898,21 @@ def check_registered_plan(
             ), "plan_request_failed"
 
     info, err_code = _run_once(row)
+
+    # 死出口自动置换(2026-12-14):死代理曾伪装成 401/查询失败,靠人肉换代理
+    # 的环节从此自动化。只置换「账号存档代理」(API 传进来的其实就是它);
+    # 调用方指定了别的代理则尊重原值。换不成就按 proxy_unreachable 如实上报。
+    if err_code == "proxy_unreachable":
+        stored = str((row.get("extra") or {}).get("proxy") or "")
+        effective = str(proxy_url or "").strip() or stored
+        if stored and effective == stored:
+            swapped = _swap_dead_proxy(email, stored)
+            if swapped:
+                proxy_url = swapped
+                row = db.get_registered(email) or row
+                info, err_code = _run_once(row)
+                if not err_code:
+                    info["proxy_swapped"] = True
 
     _RELOGIN_CODES = {
         "access_token_unauthorized",

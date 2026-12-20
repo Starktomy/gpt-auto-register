@@ -66,6 +66,16 @@ function planDotType(check) {
   if (isCheckError(check)) return 'danger'
   return PLAN_DOT[String(check?.current_plan_type || 'free').toLowerCase()] || 'info'
 }
+// 错误状态给主人看真实原因:死代理/超时/风控/重登失败详情(悬停套餐列)
+function errorDetailOf(row) {
+  const c = plusOf(row)
+  if (!c || !isCheckError(c)) return ''
+  const parts = []
+  if (c.label) parts.push(c.label)
+  if (c.error_code) parts.push(`code: ${c.error_code}`)
+  if (c.relogin_error) parts.push(`重登: ${String(c.relogin_error).slice(0, 80)}`)
+  return parts.join(' · ')
+}
 function planText(check) {
   if (!check) return ''
   if (isCheckError(check)) return check.label || check.status
@@ -690,7 +700,13 @@ onDeactivated(() => {
         </el-table-column>
         <el-table-column label="套餐" width="130">
           <template #default="{ row }">
-            <StatusDot v-if="plusOf(row)" :type="planDotType(plusOf(row))" :text="planText(plusOf(row))" />
+            <el-tooltip
+              v-if="plusOf(row) && errorDetailOf(row)"
+              :content="errorDetailOf(row)" placement="top"
+            >
+              <StatusDot :type="planDotType(plusOf(row))" :text="planText(plusOf(row))" />
+            </el-tooltip>
+            <StatusDot v-else-if="plusOf(row)" :type="planDotType(plusOf(row))" :text="planText(plusOf(row))" />
             <span v-else class="hint">未检测</span>
           </template>
         </el-table-column>

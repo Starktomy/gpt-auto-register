@@ -382,3 +382,22 @@ def proxy_pool_stats() -> dict:
         "disabled": sum(1 for i in items if i["status"] == "disabled"),
         "exhausted": sum(1 for i in items if i["status"] == "exhausted"),
     }
+
+
+def mark_proxy_dead(proxy: str, reason: str = "") -> bool:
+    """出口已死（SOCKS 连不上 / sid 过期）→ 直接停用，别再被挑走。
+
+    和 mark_proxy_cf_blocked 的区别：这是**连接层**的死亡（连代理都建不起
+    连接），不是应用层的 403 —— CF 拦截要按阈值累计，连接死亡一次就足够
+    确定这行没有价值了。幂等：不在池里也返回 False 不抛。
+    """
+    proxy = str(proxy or "").strip()
+    if not proxy:
+        return False
+    with _lock, _db() as con:
+        rc = con.execute(
+            "UPDATE proxy_pool SET enabled=0, note=? WHERE proxy=?",
+            (str(reason or "")[:120], proxy),
+        )
+        con.commit()
+        return rc.rowcount == 1

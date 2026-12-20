@@ -654,3 +654,138 @@ def test_check_registered_plan_uses_account_sticky_fingerprint(clean_db, monkeyp
     module.check_registered_plan("nofp@example.com")
     assert captured["impersonate"] == ""
     assert captured["language"] == "en-US"
+
+def test_proxy_connect_failure_is_attributed_not_masked():
+    """死代理归因为 proxy_unreachable(不可重试)——不再伪装成通用
+    plan_request_failed/查询失败,排障方向(换出口)从 label 就能看出来。"""
+    class DeadProxySession:
+        def __init__(self):
+            self.closed = False
+        def get(self, *a, **k):
+            raise RuntimeError("(97) cannot complete SOCKS5 connection to proxy")
+        def close(self):
+            self.closed = True
+
+    with pytest.raises(PlanCheckError) as exc_info:
+        check_account_plan(
+            _jwt("target"),
+            max_attempts=3,
+            retry_delay_seconds=0,
+            session_factory=DeadProxySession,
+        )
+    assert exc_info.value.code == "proxy_unreachable"
+    # 不可重试:3 次机会只实际打了一次
+    info = error_to_check_dict(exc_info.value)
+    assert info["label"] == "代理不可用"
+    assert info["error_code"] == "proxy_unreachable"
+
+
+def test_timeout_failure_stays_retryable_plan_request_failed():
+    """超时仍按普通网络错误(可重试),不误判成代理死亡。"""
+    class TimeoutSession:
+        def get(self, *a, **k):
+            raise RuntimeError("Operation timed out")
+        def close(self):
+            pass
+
+    with pytest.raises(PlanCheckError) as exc_info:
+        check_account_plan(
+            _jwt("target"),
+            max_attempts=1,
+            retry_delay_seconds=0,
+            session_factory=TimeoutSession,
+        )
+    assert exc_info.value.code == "plan_request_failed"
+    assert error_to_check_dict(exc_info.value)["label"] == "请求失败(网络)"
+
+
+def test_dead_proxy_is_auto_swapped_and_retried(clean_db, monkeypatch):
+    """死出口自动置换:挑活候选 → 探针验活 → 绑号重试;死候选(含原出口)
+    一律停用。显式传入代理时不置换(尊重调用方)。"""
+    import regix.services.plan_check as module
+
+    token = _jwt("target")
+    # 旧代理先入池(置换后应被停用);代理走顶层 proxy 键入库,和真实注册一致
+    clean_db.replace_proxies(["socks5h://dead@old:1"])
+    clean_db.save_registered({
+        "email": "swap@example.com", "access_token": token,
+        "proxy": "socks5h://dead@old:1",
+    })
+    # 池里两个候选:第一个死、第二个活
+    candidates = iter(["socks5h://cand-dead@x:1", "socks5h://cand-good@x:1"])
+    monkeypatch.setattr(
+        "regix.storage.proxies.pick_proxy", lambda: next(candidates)
+    )
+    monkeypatch.setattr(module, "_proxy_exit_alive", lambda proxy, **k: proxy.endswith("good@x:1"))
+    result = AccountPlanResult(
+        checked_at=datetime.now(timezone.utc), account_id="target",
+        current_plan_type="free", subscription_plan="chatgptfreeplan",
+        has_active_subscription=False, expires_at=None, renews_at=None,
+        plus_trial_eligible=False, plus_trial_campaign_id=None,
+    )
+    calls = []
+
+    def fake_check(at, **kwargs):
+        calls.append(kwargs.get("proxy_url"))
+        if len(calls) == 1:
+            raise PlanCheckError("proxy_unreachable", retryable=False)
+        return result
+
+    monkeypatch.setattr(module, "check_account_plan", fake_check)
+    info = module.check_registered_plan("swap@example.com")
+    assert info["status"] == "free"
+    assert info.get("proxy_swapped") is True
+    assert calls == ["", "socks5h://cand-good@x:1"]
+    stored = clean_db.get_registered("swap@example.com")
+    assert stored["extra"]["proxy"] == "socks5h://cand-good@x:1"
+    # 原死代理已被停用
+    pool = clean_db.find_proxy("socks5h://dead@old:1")
+    assert pool is not None and pool.get("enabled") in (0, False)
+    # 死候选也被停用
+    dead_cand = clean_db.find_proxy("socks5h://cand-dead@x:1")
+    assert dead_cand is None or dead_cand.get("enabled") in (0, False)
+
+
+def test_swap_circuit_breaker_stops_mass_killing_candidates(clean_db, monkeypatch):
+    """供应商整体故障(探针 100% 失败)时,连续失败达阈值即熔断:停止置换、
+    不再标死候选 —— 不再一次故障误杀 108 个池候选。"""
+    import regix.services.plan_check as module
+
+    saved = (module._PROBE_FAIL_STREAK, module._PROBE_LAST_AT)
+    try:
+        module._PROBE_FAIL_STREAK = 0
+        module._PROBE_LAST_AT = 0.0
+        import regix.storage.proxies as proxies_mod
+        picks = []
+
+        def fake_pick():
+            p = f"socks5h://c{len(picks)}@x:1"
+            picks.append(p)
+            return p
+
+        monkeypatch.setattr(proxies_mod, "pick_proxy", fake_pick)
+        monkeypatch.setattr(module, "_proxy_exit_alive", lambda proxy, **k: False)
+        dead_marks = []
+        original_mark = module._is_proxy_failure  # noqa: F841 (keep module attr check trivial)
+        from regix.storage import facade as db_facade
+        real_mark = db_facade.mark_proxy_dead
+        monkeypatch.setattr(
+            db_facade, "mark_proxy_dead",
+            lambda proxy, reason="": (dead_marks.append(proxy), real_mark(proxy, reason))[1],
+        )
+
+        # 反复置换尝试:每账号最多 3 候选,连续失败 6 次后熔断
+        for i in range(8):
+            module._swap_dead_proxy(f"u{i}@example.com", f"socks5h://old{i}@x:1")
+        assert len(picks) == 6, f"熔断后不应再挑候选,实际挑了 {len(picks)} 个"
+        assert len(dead_marks) == 6, "熔断后不应再标死候选"
+
+        # 冷却后半开:允许再探;探针恢复成功 → streak 清零
+        module._PROBE_LAST_AT -= module._PROBE_COOLDOWN_SECONDS + 1
+        monkeypatch.setattr(module, "_proxy_exit_alive", lambda proxy, **k: True)
+        clean_db.save_registered({"email": "ok@example.com", "access_token": _jwt("t"), "proxy": "socks5h://old@x:1"})
+        got = module._swap_dead_proxy("ok@example.com", "socks5h://old@x:1")
+        assert got.startswith("socks5h://c")
+        assert module._PROBE_FAIL_STREAK == 0
+    finally:
+        module._PROBE_FAIL_STREAK, module._PROBE_LAST_AT = saved

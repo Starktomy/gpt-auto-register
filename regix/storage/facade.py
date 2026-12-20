@@ -66,6 +66,7 @@ from .proxies import (
     find_proxy,
     list_proxies,
     mark_proxy_cf_blocked,
+    mark_proxy_dead,
     pick_proxy,
     proxy_pool_stats,
     proxy_release,
