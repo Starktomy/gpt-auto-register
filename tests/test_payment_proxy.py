@@ -369,3 +369,19 @@ def test_card_pay_auto_proxy_off_keeps_account_proxy(clean_db, monkeypatch):
     # auto_proxy=False 时不做任何出口检测，也不回传 proxy meta
     assert calls == []
     assert "proxy" not in result
+
+
+def test_proxykit_env_json_config_is_honored(monkeypatch, tmp_path):
+    """PROXYKIT_<KEY>_* 扁平凭据变量(一个字段一个变量)可配置 9http。"""
+    from proxykit.registry import load_config
+
+    for name in list(__import__("os").environ):
+        if name.startswith("PROXYKIT_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PROXYKIT_9HTTP_ACCOUNT", "acc")
+    monkeypatch.setenv("PROXYKIT_9HTTP_PASSWORD", "pw")
+    monkeypatch.setenv("PROXYKIT_9HTTP_DEFAULT_COUNTRY", "US")
+    monkeypatch.setenv("PROXYKIT_9HTTP_DEFAULT_TTL", "120")
+    cfg = load_config(tmp_path / "nope.json")
+    assert "9http" in cfg and cfg["9http"].account == "acc"
+    assert cfg["9http"].default_country == "US" and cfg["9http"].default_ttl == 120

@@ -484,19 +484,26 @@ wheels = [
 
 [[package]]
 name = "proxykit"
-version = "0.2.0"
+version = "0.3.0"
 source = { directory = "../proxykit" }
 dependencies = [
     { name = "curl-cffi" },
+    { name = "httpx" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "curl-cffi", specifier = ">=0.7" },
-    { name = "httpx", marker = "extra == 'risk'", specifier = ">=0.27" },
+    { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115,<1" },
+    { name = "fastapi", marker = "extra == 'test'", specifier = ">=0.115,<1" },
+    { name = "httpx", specifier = ">=0.27,<1" },
+    { name = "pydantic", marker = "extra == 'api'", specifier = ">=2.9,<3" },
+    { name = "pydantic", marker = "extra == 'test'", specifier = ">=2.9,<3" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
+    { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30,<1" },
+    { name = "uvicorn", marker = "extra == 'test'", specifier = ">=0.30,<1" },
 ]
-provides-extras = ["risk", "test"]
+provides-extras = ["api", "test"]
 
 [[package]]
 name = "pycparser"
