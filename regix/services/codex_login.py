@@ -432,6 +432,7 @@ def relogin_account(
     extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
     effective_proxy = str(proxy or "").strip() or str(extra.get("proxy") or "").strip()
 
+    rt_dead = False
     if not force_full_login:
         rt = str(row.get("refresh_token") or "").strip()
         if rt:
@@ -449,14 +450,26 @@ def relogin_account(
                     "has_session_token": bool(row.get("session_token")),
                 }
             except Exception as exc:  # noqa: BLE001
-                logger.info("[relogin] %s RT 刷新失败，回落完整重登: %s", normalized, exc)
+                # RT 已死（refresh_token_invalidated 等）：session 快路救不了它 ——
+                # session 刷新只换 web token，RT 原样残留，导出 CPA/Sub2API 时
+                # 跑 Codex 刷新还是 401（实网 2026-12-18：重登显示成功、导出 401）。
+                # 所以跳过 session 快路直接完整重登（换发新 Codex RT）；完整重登
+                # 不可用（无密码/TOTP）时再退回 session 快路保底。
+                rt_dead = True
+                logger.info("[relogin] %s RT 刷新失败，跳过 session 快路，走完整重登: %s", normalized, exc)
 
-        if not require_refresh_token:
+        if not require_refresh_token and not rt_dead:
             sess_res = _try_refresh_via_session_token(
                 normalized, row, proxy=effective_proxy
             )
             if sess_res:
                 return sess_res
+
+    def _rt_dead_session_fallback():
+        """RT 已死 + 完整重登走不通（无密码/TOTP 等）→ session 快路保底。"""
+        if rt_dead and not require_refresh_token:
+            return _try_refresh_via_session_token(normalized, row, proxy=effective_proxy)
+        return None
 
     # ── 指纹粘性（2026-12-07）：沿用这个号存着的指纹，撞 CF 墙才换新 ──
     from regix.services.fingerprint_ops import (
@@ -479,6 +492,9 @@ def relogin_account(
         # 粘着的指纹撞墙了（warmup 4 连 403 / 候选指纹全被封）→ 记命中已由
         # warmup 做过，这里换一份新指纹重来一次；只重试一次，避免死循环。
         if sticky_fp is None or not _looks_like_fingerprint_block(str(exc)):
+            fb = _rt_dead_session_fallback()
+            if fb:
+                return fb
             raise
         logger.warning(
             "[relogin] %s 粘住的指纹 %s 撞 CF 墙（%s），换新指纹重试",
@@ -486,14 +502,20 @@ def relogin_account(
             sticky_fp.get("impersonate"),
             str(exc)[:120],
         )
-        flow, result, _row = login_and_exchange(
-            normalized,
-            proxy=effective_proxy,
-            otp_timeout=otp_timeout,
-            save=True,
-            require_refresh_token=require_refresh_token,
-            fingerprint=None,
-        )
+        try:
+            flow, result, _row = login_and_exchange(
+                normalized,
+                proxy=effective_proxy,
+                otp_timeout=otp_timeout,
+                save=True,
+                require_refresh_token=require_refresh_token,
+                fingerprint=None,
+            )
+        except Exception:
+            fb = _rt_dead_session_fallback()
+            if fb:
+                return fb
+            raise
     # 把本次实际用上的指纹落库：沿用了粘着的那套 → 只记一次使用（保 TTL 计时）；
     # 首次生成或撞墙重滚 → 粘住新的（重新计时、次数归零）。
     try:

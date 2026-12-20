@@ -1043,3 +1043,71 @@ def test_cpa_and_sub2api_json_export_and_api(monkeypatch, clean_db):
 
     r_empty = client.post("/api/registered/export", json={"format": "cpa_json", "emails": ["empty-at@example.com"]})
     assert r_empty.status_code == 400
+
+
+def test_relogin_dead_rt_skips_session_fast_path_and_full_logs(monkeypatch, clean_db):
+    """RT 已死（刷新 401）时:session 快路救不了 RT,必须走完整重登换新 Codex RT。
+    实网事故:重登返回 session_refresh 成功,但旧死 RT 残留 → 导出 401。"""
+    import regix.services.codex_login as cl
+    import regix.services.token_ops as token_ops_module
+
+    clean_db.save_registered({
+        "email": "deadrt@example.com", "password": "Pw123456789!abc",
+        "access_token": "old-at", "refresh_token": "dead-rt",
+        "totp_secret": "JBSWY3DPEHPK3PXP",
+    })
+
+    def boom(rt, *, timeout=30, proxy="", impersonate=""):
+        raise RuntimeError("Codex token 刷新失败 HTTP 401: refresh_token_invalidated")
+
+    monkeypatch.setattr(token_ops_module, "refresh_codex_token", boom)
+    called = {"session": 0, "full": 0}
+
+    def fake_session(email, row, *, proxy=""):
+        called["session"] += 1
+        return {"ok": True, "email": email, "method": "session_refresh",
+                "has_access_token": True, "has_refresh_token": True, "has_session_token": True}
+
+    def fake_full(email, *, proxy="", otp_timeout=180, save=True,
+                  require_refresh_token=False, fingerprint=None):
+        called["full"] += 1
+        return (
+            SimpleNamespace(_fingerprint={"impersonate": "chrome150"}),
+            {"access_token": "new-codex-at", "refresh_token": "new-rt", "session_token": "st"},
+            {"access_token": "new-codex-at", "refresh_token": "new-rt", "session_token": "st"},
+        )
+
+    monkeypatch.setattr(cl, "_try_refresh_via_session_token", fake_session)
+    monkeypatch.setattr(cl, "login_and_exchange", fake_full)
+    monkeypatch.setattr(cl, "_close_flow_session", lambda flow: None)
+
+    res = cl.relogin_account("deadrt@example.com")
+    assert res["method"] == "protocol_login"
+    assert called == {"session": 0, "full": 1}  # 跳过 session 快路,直接完整登录
+
+
+def test_relogin_dead_rt_falls_back_to_session_when_full_login_fails(monkeypatch, clean_db):
+    """RT 已死 + 完整重登走不通(无密码/TOTP) → 退回 session 快路保底,不裸抛。"""
+    import regix.services.codex_login as cl
+    import regix.services.token_ops as token_ops_module
+
+    clean_db.save_registered({
+        "email": "nopw-deadrt@example.com", "access_token": "old-at", "refresh_token": "dead-rt",
+    })
+
+    def boom(rt, *, timeout=30, proxy="", impersonate=""):
+        raise RuntimeError("refresh_token_invalidated")
+
+    monkeypatch.setattr(token_ops_module, "refresh_codex_token", boom)
+
+    def fake_full(*a, **k):
+        raise cl.CodexLoginError("缺密码,无法完整重登")
+
+    def fake_session(email, row, *, proxy=""):
+        return {"ok": True, "email": email, "method": "session_refresh",
+                "has_access_token": True, "has_refresh_token": True, "has_session_token": True}
+
+    monkeypatch.setattr(cl, "login_and_exchange", fake_full)
+    monkeypatch.setattr(cl, "_try_refresh_via_session_token", fake_session)
+    res = cl.relogin_account("nopw-deadrt@example.com")
+    assert res["method"] == "session_refresh"
